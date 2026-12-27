@@ -704,7 +704,7 @@ export default function SettingsPage() {
         </div>
         <nav
           aria-label="目录"
-          className="sticky top-6 hidden w-40 shrink-0 lg:block"
+          className="no-scrollbar sticky top-11 z-10 hidden max-h-[calc(100vh-3rem)] w-40 shrink-0 self-start overflow-y-auto lg:block"
         >
           <div className="mb-2 text-sm font-medium">目录</div>
           <ul className="flex flex-col gap-1 text-sm text-muted-foreground">

@@ -25,9 +25,9 @@ export default function AppLayout() {
   }, [pathname]);
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      <aside className="hidden w-56 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground md:flex">
-        <div className="flex h-14 items-center px-5 text-base font-semibold">
+    <div className="flex h-screen overflow-hidden bg-background text-foreground">
+      <aside className="no-scrollbar hidden h-full w-56 shrink-0 flex-col overflow-y-auto border-r bg-sidebar text-sidebar-foreground md:flex">
+        <div className="flex h-14 shrink-0 items-center px-5 text-base font-semibold">
           RecGram
         </div>
         <nav className="flex flex-col gap-1 px-3 py-2">
@@ -50,12 +50,12 @@ export default function AppLayout() {
           ))}
         </nav>
       </aside>
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="border-b md:hidden">
+      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="shrink-0 border-b md:hidden">
           <div className="flex h-12 items-center px-4 font-semibold">
             RecGram
           </div>
-          <nav className="flex gap-1 overflow-x-auto px-3 pb-2">
+          <nav className="no-scrollbar flex gap-1 overflow-x-auto px-3 pb-2">
             {navItems.map(({ to, label, icon: Icon }) => (
               <NavLink
                 key={to}
@@ -75,7 +75,7 @@ export default function AppLayout() {
             ))}
           </nav>
         </header>
-        <main className="flex-1 p-4 md:p-6">
+        <main className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
           <Outlet />
         </main>
       </div>
