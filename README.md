@@ -35,7 +35,8 @@
 - `internal/telegram/`: 多账号 Telegram 登录与消息/文件发送.
 - `internal/server/`: HTTP API 与录制/转码/发送队列.
 - `internal/store/`: SQLite 存储.
-- `web/`: 前端项目.
+- `e2e/`: 后端端到端测试.
+- `web/`: 前端项目, `web/e2e/` 为 Playwright 浏览器端到端测试.
 
 ## 快速开始
 
@@ -68,6 +69,21 @@ pnpm dev
 ```sh
 cd web
 pnpm build
+```
+
+## 测试
+
+后端端到端测试:
+
+```sh
+go test ./e2e
+```
+
+前端 Playwright 端到端测试 (首次运行如缺少浏览器, 先执行 `cd web && pnpm exec playwright install chromium`):
+
+```sh
+cd web
+pnpm e2e
 ```
 
 ## 平台说明

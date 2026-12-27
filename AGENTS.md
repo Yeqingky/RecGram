@@ -14,15 +14,19 @@
 - `internal/server/`: HTTP API, 录制事件落库与录制/转码/发送队列.
 - `internal/store/`: SQLite 表结构与数据访问.
 - `web/`: 前端, 使用 pnpm, React, Vite, React Router, Tailwind CSS, shadcn/ui, Lucide 图标, 要求 Node >= 22.
-- `web/vite.config.ts`: Vite 配置, 开发服务器监听 `8000` 端口并将 `/api` 代理到 `http://127.0.0.1:8080`.
+- `web/vite.config.ts`: Vite 配置, 开发服务器监听 `8000` 端口并将 `/api` 代理到 `http://127.0.0.1:8080`, 可通过 `API_TARGET` 环境变量覆盖代理目标.
 - `web/pnpm-workspace.yaml`: pnpm 12 的 `allowBuilds` 配置.
+- `e2e/`: 后端端到端测试, 使用临时 SQLite 与 `httptest` 启动完整服务.
+- `web/e2e/` 与 `web/playwright.config.ts`: Playwright 浏览器端到端测试, 自动启动隔离后端与 Vite 开发服务器.
 
 ## 常用命令
 
 - 后端开发: `go run .`
 - 后端构建: `go build .`
 - 后端测试: `go test ./...`
+- 后端端到端测试: `go test ./e2e`
 - 前端安装: `cd web && pnpm install`
+- 前端端到端测试: `cd web && pnpm e2e`
 - 前端开发: `cd web && pnpm dev`
 - 前端构建: `cd web && pnpm build`
 - 前端类型检查: `cd web && pnpm exec tsc --noEmit`
@@ -67,3 +71,4 @@
 - 前端图标统一使用 `lucide-react`, 按需导入.
 - 前端状态标签只用于异常或需关注状态, 普通状态使用文本; 表格加载使用骨架屏; 表格统一使用分页, 默认每页 20 条, 可选 10/20/50/100, 最大 100 条 (任务关联弹窗不显示分页); 横向滚动容器统一使用共享 `ScrollContainer` 组件, 支持平滑的 Shift + 滚轮横向滚动; 左侧导航固定于视口高度, 设置页右侧目录固定于视口, 主内容区独立滚动并隐藏右侧滚动条; 弹窗内操作使用内联确认, 不嵌套弹窗; 弹窗内容保持固定定位与合成层稳定, 避免入场动画结束后出现像素位移.
 - 前端使用 pnpm 管理依赖, 不提交 `node_modules` 和构建产物.
+- 端到端测试分为后端 `e2e/` Go 测试与前端 `web/e2e/` Playwright 测试; Playwright 测试自动启动使用临时 `DATA_DIR` 的后端 (`18080`) 与 Vite (`18000`), 可通过 `RECGRAM_E2E_BACKEND_PORT` / `RECGRAM_E2E_FRONTEND_PORT` 覆盖端口, 发送进度浮层通过模拟任务队列 SSE 验证.

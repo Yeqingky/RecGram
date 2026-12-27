@@ -21,7 +21,7 @@ import {
 import { errorMessage } from '@/utils/format';
 import { CircleAlert, KeyRound, Loader2, LogIn, Send } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { useForm } from 'react-hook-form';
+import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 
 interface AccountFormValues {
@@ -285,24 +285,30 @@ export default function TelegramAccountDialog({
             <Input id="telegram-account-name" {...form.register('name')} />
           </FormField>
           <FormField label="类型">
-            <RadioGroup
-              value={mode}
-              onValueChange={(value) => {
-                const nextMode = value as AccountFormValues['mode'];
-                setMode(nextMode);
-                form.setValue('mode', nextMode, { shouldValidate: true });
-              }}
-              className="flex gap-4"
-            >
-              <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <RadioGroupItem value="bot" />
-                机器人
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <RadioGroupItem value="user" />
-                用户账号
-              </label>
-            </RadioGroup>
+            <Controller
+              control={form.control}
+              name="mode"
+              render={({ field }) => (
+                <RadioGroup
+                  value={field.value}
+                  onValueChange={(value) => {
+                    const nextMode = value as AccountFormValues['mode'];
+                    setMode(nextMode);
+                    field.onChange(value);
+                  }}
+                  className="flex gap-4"
+                >
+                  <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <RadioGroupItem value="bot" />
+                    机器人
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <RadioGroupItem value="user" />
+                    用户账号
+                  </label>
+                </RadioGroup>
+              )}
+            />
           </FormField>
           <FormField
             label="API ID"
