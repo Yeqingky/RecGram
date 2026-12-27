@@ -24,6 +24,18 @@ import (
 	"github.com/Yeqingky/RecGram/internal/store"
 )
 
+const (
+	standardFileSizeLimit = int64(2000 * 1024 * 1024)
+	premiumFileSizeLimit  = int64(4000 * 1024 * 1024)
+)
+
+func fileSizeLimit(premium bool) int64 {
+	if premium {
+		return premiumFileSizeLimit
+	}
+	return standardFileSizeLimit
+}
+
 var (
 	// ErrNotConfigured 表示 Telegram 账号尚未完成必要配置.
 	ErrNotConfigured = errors.New("Telegram 未配置")
@@ -256,11 +268,13 @@ func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, 
 	if info.IsDir() {
 		return errors.New("录制文件不是普通文件")
 	}
-	if info.Size() > 2000*1024*1024 {
-		return errors.New("文件超过 Telegram 单文件 2000 MiB 限制")
-	}
-	if _, err := w.ensureAuthorized(ctx, client, true); err != nil {
+	authStatus, err := w.ensureAuthorized(ctx, client, true)
+	if err != nil {
 		return err
+	}
+	limit := fileSizeLimit(authStatus.User != nil && authStatus.User.Premium)
+	if info.Size() > limit {
+		return fmt.Errorf("文件超过 Telegram 单文件 %d MiB 限制", limit/(1024*1024))
 	}
 	numericID, isNumeric := parseNumericTarget(target)
 

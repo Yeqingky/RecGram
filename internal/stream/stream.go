@@ -35,19 +35,15 @@ func NormalizeFormat(format string, u *url.URL) string {
 	return "flv"
 }
 
-// Record 按流格式录制直播流, basePath 为不带扩展名的输出路径前缀, 返回最终文件路径.
-func Record(ctx context.Context, src Source, basePath string) (string, error) {
+// Record 按流格式录制直播流, basePath 为不带扩展名的输出路径前缀, 返回按顺序切分出的文件路径.
+func Record(ctx context.Context, src Source, basePath string) ([]string, error) {
 	return RecordWithStart(ctx, src, basePath, nil)
 }
 
-// RecordWithStart 在确定输出文件路径后通过 onStart 通知调用方, 再开始录制.
-func RecordWithStart(ctx context.Context, src Source, basePath string, onStart func(path string)) (string, error) {
+// RecordWithStart 在每个分片文件创建后通过 onStart 通知调用方, 再开始写入.
+func RecordWithStart(ctx context.Context, src Source, basePath string, onStart func(path string)) ([]string, error) {
 	if NormalizeFormat(src.Format, src.URL) == "hls" {
 		return recordHLS(ctx, src, basePath, onStart)
 	}
-	output := basePath + ".flv"
-	if onStart != nil {
-		onStart(output)
-	}
-	return output, recordFLV(ctx, src, output)
+	return recordFLV(ctx, src, basePath, onStart)
 }

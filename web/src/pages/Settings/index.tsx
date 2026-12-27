@@ -7,7 +7,6 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Switch } from '@/components/ui/switch';
 import {
   Tooltip,
   TooltipContent,
@@ -15,7 +14,6 @@ import {
 } from '@/components/ui/tooltip';
 import {
   api,
-  type ConvertFailureAction,
   type Settings,
   type TargetDisplayMode,
 } from '@/services/api';
@@ -27,8 +25,6 @@ import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 
 interface SettingsFormValues {
-  convert_to_mp4: boolean;
-  convert_failure_action: ConvertFailureAction;
   max_recording_concurrency: number;
   max_convert_concurrency: number;
   max_send_concurrency: number;
@@ -60,8 +56,6 @@ function formatFfmpegVersion(version: string): string {
 export default function SettingsPage() {
   const form = useForm<SettingsFormValues>({
     defaultValues: {
-      convert_to_mp4: false,
-      convert_failure_action: 'send_original',
       max_recording_concurrency: 0,
       max_convert_concurrency: 1,
       max_send_concurrency: 0,
@@ -88,8 +82,6 @@ export default function SettingsPage() {
       setSettings(data);
       setFfmpegMode(data.ffmpeg_path ? 'manual' : 'auto');
       form.reset({
-        convert_to_mp4: data.convert_to_mp4,
-        convert_failure_action: data.convert_failure_action,
         max_recording_concurrency: data.max_recording_concurrency,
         max_convert_concurrency: data.max_convert_concurrency,
         max_send_concurrency: data.max_send_concurrency,
@@ -119,9 +111,6 @@ export default function SettingsPage() {
     setSaving('preferences');
     try {
       const data = await api.updateSettings({
-        convert_to_mp4: settings?.convert_to_mp4 ?? false,
-        convert_failure_action:
-          settings?.convert_failure_action ?? 'send_original',
         max_recording_concurrency: settings?.max_recording_concurrency ?? 0,
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
         max_send_concurrency: settings?.max_send_concurrency ?? 0,
@@ -150,9 +139,6 @@ export default function SettingsPage() {
     setSaving('basic');
     try {
       const data = await api.updateSettings({
-        convert_to_mp4: Boolean(values.convert_to_mp4),
-        convert_failure_action:
-          values.convert_failure_action ?? 'send_original',
         max_recording_concurrency: normalizeNumber(
           Number(values.max_recording_concurrency),
           0,
@@ -181,8 +167,6 @@ export default function SettingsPage() {
       });
       setSettings(data);
       setFfmpegMode(data.ffmpeg_path ? 'manual' : 'auto');
-      form.setValue('convert_to_mp4', data.convert_to_mp4);
-      form.setValue('convert_failure_action', data.convert_failure_action);
       form.setValue(
         'max_recording_concurrency',
         data.max_recording_concurrency,
@@ -217,9 +201,6 @@ export default function SettingsPage() {
     setSaving('monitor');
     try {
       const data = await api.updateSettings({
-        convert_to_mp4: settings?.convert_to_mp4 ?? false,
-        convert_failure_action:
-          settings?.convert_failure_action ?? 'send_original',
         max_recording_concurrency: settings?.max_recording_concurrency ?? 0,
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
         max_send_concurrency: settings?.max_send_concurrency ?? 0,
@@ -243,8 +224,6 @@ export default function SettingsPage() {
           : Boolean(values.auto_delete_original_after_send),
       });
       setSettings(data);
-      form.setValue('convert_to_mp4', data.convert_to_mp4);
-      form.setValue('convert_failure_action', data.convert_failure_action);
       form.setValue(
         'max_recording_concurrency',
         data.max_recording_concurrency,
@@ -274,8 +253,6 @@ export default function SettingsPage() {
     }
   });
 
-  const ffmpegAvailable = settings?.ffmpeg_status === 'available';
-  const convertToMP4 = form.watch('convert_to_mp4');
   const autoCleanupValues: AutoCleanupValues = {
     auto_delete_original_after_convert: form.watch(
       'auto_delete_original_after_convert',
@@ -451,80 +428,6 @@ export default function SettingsPage() {
                           </div>
                         </div>
                       </div>
-                    </div>
-                  </div>
-                  <div className="rounded-lg border">
-                    <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
-                      转码设置
-                    </div>
-                    <div
-                      className={cn('p-4', !ffmpegAvailable && 'opacity-60')}
-                    >
-                      <div className="flex items-center justify-between gap-4 px-1">
-                        <Label
-                          htmlFor="convert-to-mp4"
-                          className={cn(
-                            !ffmpegAvailable && 'text-muted-foreground',
-                          )}
-                        >
-                          转为 MP4 后再发送
-                        </Label>
-                        <Controller
-                          control={form.control}
-                          name="convert_to_mp4"
-                          render={({ field }) => (
-                            <Switch
-                              id="convert-to-mp4"
-                              checked={field.value}
-                              disabled={!ffmpegAvailable}
-                              onCheckedChange={field.onChange}
-                            />
-                          )}
-                        />
-                      </div>
-                      <div
-                        className={cn(
-                          'grid transition-all duration-200 ease-out',
-                          convertToMP4
-                            ? 'grid-rows-[1fr] opacity-100'
-                            : 'grid-rows-[0fr] opacity-0',
-                        )}
-                        aria-hidden={!convertToMP4}
-                        inert={!convertToMP4}
-                      >
-                        <div className="overflow-hidden">
-                          <div className="flex flex-col gap-4 px-1 pt-4 pb-1">
-                            <div className="flex items-center justify-between gap-4">
-                              <Label htmlFor="convert-failure-action">
-                                转码失败处理
-                              </Label>
-                              <Controller
-                                control={form.control}
-                                name="convert_failure_action"
-                                render={({ field }) => (
-                                  <select
-                                    id="convert-failure-action"
-                                    value={field.value}
-                                    disabled={!ffmpegAvailable}
-                                    onChange={field.onChange}
-                                    className={selectClassName}
-                                  >
-                                    <option value="send_original">
-                                      发送原文件
-                                    </option>
-                                    <option value="queue">加入等待队列</option>
-                                  </select>
-                                )}
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                      {!ffmpegAvailable ? (
-                        <p className="mt-2 px-1 text-xs text-muted-foreground">
-                          此功能依赖 FFmpeg, 请先配置 FFmpeg
-                        </p>
-                      ) : null}
                     </div>
                   </div>
                   <div className="rounded-lg border">

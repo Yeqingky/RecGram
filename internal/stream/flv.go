@@ -3,6 +3,7 @@
 package stream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -10,15 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 )
 
 const (
-	audioTag  uint8 = 8
-	videoTag  uint8 = 9
-	scriptTag uint8 = 18
-
-	ioRetryCount = 3
+	audioTag      uint8 = 8
+	videoTag      uint8 = 9
+	scriptTag     uint8 = 18
+	maxFLVTagSize       = 0xFFFFFF + 15
 )
 
 var (
@@ -28,14 +27,14 @@ var (
 	errUnknownTag   = errors.New("未知的 FLV 标签类型")
 )
 
-// recordFLV 从直播流地址拉取 FLV 数据并写入指定文件.
-func recordFLV(ctx context.Context, source Source, filePath string) error {
+// recordFLV 从直播流地址拉取 FLV 数据, 接近上限时优先在关键帧处分片.
+func recordFLV(ctx context.Context, source Source, basePath string, onStart func(path string)) ([]string, error) {
 	if source.URL == nil {
-		return errors.New("直播流地址为空")
+		return nil, errors.New("直播流地址为空")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.URL.String(), nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 	for k, v := range source.Headers {
@@ -44,54 +43,64 @@ func recordFLV(ctx context.Context, source Source, filePath string) error {
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("拉取直播流失败: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("拉取直播流失败: HTTP %d", resp.StatusCode)
 	}
-	input := newBufferedReader(resp.Body)
-	defer input.Free()
-	output, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
+	input := bufio.NewReader(resp.Body)
+	header := make([]byte, 9)
+	if _, err := io.ReadFull(input, header); err != nil {
+		return nil, err
 	}
-	defer output.Close()
+	if !bytes.Equal(header[:4], flvSign) {
+		return nil, errNotFLVStream
+	}
+	if binary.BigEndian.Uint32(header[5:]) != 9 {
+		return nil, errNotFLVStream
+	}
+	previousTagSize := make([]byte, 4)
+	if _, err := io.ReadFull(input, previousTagSize); err != nil {
+		return nil, err
+	}
 
-	parser := &flvParser{input: input, output: output}
+	writer := newRollingFile(basePath, ".flv", PartSizeLimit, onStart)
+	defer writer.close()
+	fileHeader := append(append([]byte(nil), header...), 0, 0, 0, 0)
+	if err := writer.openNew(); err != nil {
+		return nil, err
+	}
+	if err := writer.write(fileHeader); err != nil {
+		return writer.Paths(), err
+	}
+
+	parser := &flvParser{
+		input:      input,
+		writer:     writer,
+		fileHeader: fileHeader,
+	}
 	err = parser.parse(ctx)
 	if err != nil && ctx.Err() != nil {
-		return nil
+		return writer.Paths(), nil
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil
+		return writer.Paths(), nil
 	}
-	return err
+	return writer.Paths(), err
 }
 
 type flvParser struct {
-	input          *bufferedReader
-	output         io.Writer
+	input          *bufio.Reader
+	writer         *rollingFile
+	fileHeader     []byte
+	metaTag        []byte
+	videoSeqTag    []byte
+	audioSeqTag    []byte
 	avcHeaderCount uint8
-	tagCount       uint32
 }
 
 func (p *flvParser) parse(ctx context.Context) error {
-	header, err := p.input.ReadN(9)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(header[:4], flvSign) {
-		return errNotFLVStream
-	}
-	if binary.BigEndian.Uint32(header[5:]) != 9 {
-		return errNotFLVStream
-	}
-	if err := p.writeAll(p.input.AllBytes()); err != nil {
-		return err
-	}
-	p.input.Reset()
-
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -103,118 +112,97 @@ func (p *flvParser) parse(ctx context.Context) error {
 }
 
 func (p *flvParser) parseTag() error {
-	p.tagCount++
-	header, err := p.input.ReadN(15)
-	if err != nil {
+	header := make([]byte, 11)
+	if _, err := io.ReadFull(p.input, header); err != nil {
 		return err
 	}
-	tagType := header[4]
-	length := uint32(header[5])<<16 | uint32(header[6])<<8 | uint32(header[7])
+	tagType := header[0]
+	length := int(header[1])<<16 | int(header[2])<<8 | int(header[3])
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(p.input, payload); err != nil {
+		return err
+	}
+	trailer := make([]byte, 4)
+	if _, err := io.ReadFull(p.input, trailer); err != nil {
+		return err
+	}
+	wire := make([]byte, 0, len(header)+len(payload)+len(trailer))
+	wire = append(wire, header...)
+	wire = append(wire, payload...)
+	wire = append(wire, trailer...)
+
+	isKeyframe := false
 	switch tagType {
 	case audioTag:
-		return p.parseAudioTag(length)
+		if length < 1 {
+			return fmt.Errorf("音频标签长度无效: %d", length)
+		}
+		if length >= 2 && payload[0]>>4 == 10 && payload[1] == 0 {
+			p.audioSeqTag = append([]byte(nil), wire...)
+		}
 	case videoTag:
-		return p.parseVideoTag(length)
+		if length < 1 {
+			return fmt.Errorf("视频标签长度无效: %d", length)
+		}
+		isKeyframe = payload[0]>>4 == 1
+		codecID := payload[0] & 0x0f
+		if codecID == 7 {
+			if length < 2 {
+				return fmt.Errorf("视频标签长度无效: %d", length)
+			}
+			packetType := payload[1]
+			if packetType == 1 {
+				if length < 5 {
+					return fmt.Errorf("视频标签长度无效: %d", length)
+				}
+			} else if packetType == 0 {
+				p.avcHeaderCount++
+				if p.avcHeaderCount > 1 {
+					return errors.New("检测到新的 SPS/PPS 序列头")
+				}
+				p.videoSeqTag = append([]byte(nil), wire...)
+			}
+		}
 	case scriptTag:
-		return p.parseScriptTag(length)
+		if p.metaTag == nil {
+			p.metaTag = append([]byte(nil), wire...)
+		}
 	default:
 		return errUnknownTag
 	}
-}
 
-func (p *flvParser) parseAudioTag(length uint32) error {
-	if length < 1 {
-		return fmt.Errorf("音频标签长度无效: %d", length)
+	rotate := p.writer.size+int64(len(wire)) > p.writer.limit
+	if isKeyframe && p.writer.size >= p.writer.limit-maxFLVTagSize {
+		rotate = true
 	}
-	_, err := p.input.ReadByte()
-	if err != nil {
-		return err
-	}
-	remaining := length - 1
-	if err := p.writeAll(p.input.AllBytes()); err != nil {
-		return err
-	}
-	p.input.Reset()
-	if remaining > 0 {
-		return p.copyN(remaining)
-	}
-	return nil
-}
-
-func (p *flvParser) parseVideoTag(length uint32) error {
-	if length < 1 {
-		return fmt.Errorf("视频标签长度无效: %d", length)
-	}
-	b, err := p.input.ReadByte()
-	if err != nil {
-		return err
-	}
-	remaining := length - 1
-	codeID := b & 0x0f
-	if codeID == 7 {
-		packetType, err := p.input.ReadByte()
-		if err != nil {
+	if rotate {
+		if err := p.writer.openNew(); err != nil {
 			return err
 		}
-		remaining--
-		if packetType == 1 {
-			if _, err := p.input.ReadN(3); err != nil {
+		if err := p.writer.write(p.fileHeader); err != nil {
+			return err
+		}
+		included := false
+		for _, cached := range [][]byte{p.metaTag, p.videoSeqTag, p.audioSeqTag} {
+			if len(cached) == 0 {
+				continue
+			}
+			if err := p.writer.write(cached); err != nil {
 				return err
 			}
-			remaining -= 3
-		} else if packetType == 0 {
-			p.avcHeaderCount++
-			if p.avcHeaderCount > 1 {
-				return errors.New("检测到新的 SPS/PPS 序列头")
+			if bytes.Equal(cached, wire) {
+				included = true
 			}
 		}
-	}
-	if err := p.writeAll(p.input.AllBytes()); err != nil {
-		return err
-	}
-	p.input.Reset()
-	if remaining > 0 {
-		return p.copyN(remaining)
-	}
-	return nil
-}
-
-func (p *flvParser) parseScriptTag(length uint32) error {
-	if err := p.writeAll(p.input.AllBytes()); err != nil {
-		return err
-	}
-	p.input.Reset()
-	return p.copyN(length)
-}
-
-func (p *flvParser) copyN(n uint32) error {
-	if n == 0 {
+		if !included {
+			if err := p.writer.write(wire); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	written, err := io.CopyN(p.output, p.input, int64(n))
-	if err != nil {
-		if err == io.EOF && written == int64(n) {
-			return nil
-		}
+	if err := p.writer.write(wire); err != nil {
 		return err
-	}
-	if written != int64(n) {
-		return fmt.Errorf("复制直播流数据不完整: 期望 %d, 实际 %d", n, written)
-	}
-	return nil
-}
-
-func (p *flvParser) writeAll(data []byte) error {
-	left := len(data)
-	for retry := ioRetryCount; retry > 0 && left > 0; retry-- {
-		written, err := p.output.Write(data[len(data)-left:])
-		left -= written
-		if err != nil {
-			return err
-		}
-	}
-	if left != 0 {
-		return fmt.Errorf("写入 FLV 数据失败: 剩余 %d 字节", left)
 	}
 	return nil
 }

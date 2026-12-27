@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -149,7 +150,7 @@ func ProbeVideo(ctx context.Context, ffmpegPath, inputPath string) (VideoInfo, e
 
 // ConvertToMP4 使用 ffmpeg 将录制文件无损封装为 MP4.
 func ConvertToMP4(ctx context.Context, ffmpegPath, inputPath, outputPath string) error {
-	cmd := exec.CommandContext(ctx, ffmpegPath,
+	return runFFmpeg(ctx, ffmpegPath, []string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-y",
@@ -159,7 +160,60 @@ func ConvertToMP4(ctx context.Context, ffmpegPath, inputPath, outputPath string)
 		"-c", "copy",
 		"-movflags", "+faststart",
 		outputPath,
-	)
+	}, outputPath)
+}
+
+// ConcatToMP4 使用 ffmpeg concat 合并多个录制文件并无损封装为 MP4.
+func ConcatToMP4(ctx context.Context, ffmpegPath string, inputPaths []string, outputPath string) error {
+	if len(inputPaths) == 0 {
+		return errors.New("没有可合并的录制文件")
+	}
+	if len(inputPaths) == 1 {
+		return ConvertToMP4(ctx, ffmpegPath, inputPaths[0], outputPath)
+	}
+	dir := filepath.Dir(outputPath)
+	list, err := os.CreateTemp(dir, ".concat-*.txt")
+	if err != nil {
+		return fmt.Errorf("创建合并列表失败: %w", err)
+	}
+	listPath := list.Name()
+	defer os.Remove(listPath)
+	if _, err := list.WriteString("ffconcat version 1.0\n"); err != nil {
+		_ = list.Close()
+		return err
+	}
+	for _, inputPath := range inputPaths {
+		absPath, err := filepath.Abs(inputPath)
+		if err != nil {
+			_ = list.Close()
+			return err
+		}
+		escaped := strings.ReplaceAll(absPath, "'", `'\''`)
+		if _, err := fmt.Fprintf(list, "file '%s'\n", escaped); err != nil {
+			_ = list.Close()
+			return err
+		}
+	}
+	if err := list.Close(); err != nil {
+		return err
+	}
+	return runFFmpeg(ctx, ffmpegPath, []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-y",
+		"-f", "concat",
+		"-safe", "0",
+		"-i", listPath,
+		"-map", "0:v?",
+		"-map", "0:a?",
+		"-c", "copy",
+		"-movflags", "+faststart",
+		outputPath,
+	}, outputPath)
+}
+
+func runFFmpeg(ctx context.Context, ffmpegPath string, args []string, outputPath string) error {
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

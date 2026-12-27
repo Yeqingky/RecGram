@@ -614,7 +614,7 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 		Format:  selected.Format,
 		Headers: selected.Headers,
 	}
-	path, err := stream.RecordWithStart(recCtx, source, basePath, func(outputPath string) {
+	paths, err := stream.RecordWithStart(recCtx, source, basePath, func(outputPath string) {
 		r.mu.Lock()
 		r.fileName = filepath.Base(outputPath)
 		r.mu.Unlock()
@@ -625,13 +625,20 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 	if err != nil {
 		finalErr = err
 	}
-	r.finalizeRecording(path, hostName, roomName)
+	r.finalizeRecording(paths, hostName, roomName)
 }
 
-func (r *runner) finalizeRecording(path, hostName, roomName string) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		_ = os.Remove(path)
+func (r *runner) finalizeRecording(paths []string, hostName, roomName string) {
+	files := make([]RecordingFile, 0, len(paths))
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			_ = os.Remove(path)
+			continue
+		}
+		files = append(files, RecordingFile{Path: path, Size: info.Size()})
+	}
+	if len(files) == 0 {
 		return
 	}
 	callback := r.onRecord
@@ -645,7 +652,7 @@ func (r *runner) finalizeRecording(path, hostName, roomName string) {
 		HostName:    hostName,
 		RoomName:    roomName,
 		Status:      "completed",
-		Files:       []RecordingFile{{Path: path, Size: info.Size()}},
+		Files:       files,
 		CompletedAt: time.Now(),
 	})
 }

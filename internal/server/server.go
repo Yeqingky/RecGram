@@ -191,6 +191,9 @@ func (s *Server) triggerQueues() {
 }
 
 func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
+	if len(event.Files) == 0 {
+		return
+	}
 	status := "skipped"
 	var accountID, targetID int64
 	var chatID string
@@ -203,74 +206,70 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 			status = "pending"
 		}
 	}
+	createdAt := event.CompletedAt.Unix()
+	if createdAt == 0 {
+		createdAt = time.Now().Unix()
+	}
+	files := make([]store.RecordingFile, 0, len(event.Files))
+	fileSize := int64(0)
 	for _, file := range event.Files {
-		createdAt := event.CompletedAt.Unix()
-		if createdAt == 0 {
-			createdAt = time.Now().Unix()
+		files = append(files, store.RecordingFile{Path: file.Path, Size: file.Size})
+		fileSize += file.Size
+	}
+	firstPath := files[0].Path
+	rec := store.Recording{
+		TargetURL:         event.URL,
+		LiveID:            event.LiveID,
+		Platform:          event.Platform,
+		HostName:          event.HostName,
+		RoomName:          event.RoomName,
+		FilePath:          firstPath,
+		FileName:          filepath.Base(firstPath),
+		FileSize:          fileSize,
+		Files:             files,
+		Status:            status,
+		TelegramAccountID: accountID,
+		TelegramTargetID:  targetID,
+		TelegramChat:      chatID,
+		CreatedAt:         createdAt,
+	}
+	recID, inserted, err := s.st.InsertRecording(rec)
+	if err != nil {
+		log.Printf("保存录制记录失败: %v", err)
+		return
+	}
+	if !inserted {
+		return
+	}
+	rec.ID = recID
+	taskID, err := s.ensureRecordingTaskForEvent(rec, createdAt)
+	if err != nil {
+		log.Printf("保存录制队列任务失败: %v", err)
+		return
+	}
+	rec.TaskID = taskID
+	switch status {
+	case "pending":
+		if _, err := s.ensureStageTask("convert", &rec); err != nil {
+			log.Printf("创建队列任务失败: %v", err)
 		}
-		rec := store.Recording{
-			TargetURL:         event.URL,
-			LiveID:            event.LiveID,
-			Platform:          event.Platform,
-			HostName:          event.HostName,
-			RoomName:          event.RoomName,
-			FilePath:          file.Path,
-			FileName:          filepath.Base(file.Path),
-			FileSize:          file.Size,
-			Status:            status,
-			TelegramAccountID: accountID,
-			TelegramTargetID:  targetID,
-			TelegramChat:      chatID,
-			CreatedAt:         createdAt,
-		}
-		recID, inserted, err := s.st.InsertRecording(rec)
-		if err != nil {
-			log.Printf("保存录制记录失败: %v", err)
-			continue
-		}
-		if !inserted {
-			continue
-		}
-		rec.ID = recID
-		taskID, err := s.ensureRecordingTaskForEvent(rec, createdAt)
-		if err != nil {
-			log.Printf("保存录制队列任务失败: %v", err)
-			continue
-		}
-		rec.TaskID = taskID
-		switch status {
-		case "pending":
-			settings, err := s.st.GetSettings()
-			if err != nil {
-				log.Printf("读取设置失败: %v", err)
-				continue
-			}
-			effective := s.effectiveSettings(settings, rec)
-			queue := "send"
-			if effective.ConvertToMP4 {
-				queue = "convert"
-			}
-			if _, err := s.ensureStageTask(queue, &rec); err != nil {
-				log.Printf("创建队列任务失败: %v", err)
-			}
-			s.triggerQueues()
-		case "skipped":
-			if _, err := s.st.CreateQueueTask(store.QueueHistory{
-				Queue:       "send",
-				TaskID:      rec.TaskID,
-				RecordingID: rec.ID,
-				FileName:    rec.FileName,
-				HostName:    rec.HostName,
-				RoomName:    rec.RoomName,
-				TargetURL:   rec.TargetURL,
-				Status:      "skipped",
-				Message:     "未配置 Telegram 发送目标",
-				FileSize:    rec.FileSize,
-				CreatedAt:   createdAt,
-				FinishedAt:  createdAt,
-			}); err != nil {
-				log.Printf("保存发送队列任务失败: %v", err)
-			}
+		s.triggerQueues()
+	case "skipped":
+		if _, err := s.st.CreateQueueTask(store.QueueHistory{
+			Queue:       "send",
+			TaskID:      rec.TaskID,
+			RecordingID: rec.ID,
+			FileName:    rec.FileName,
+			HostName:    rec.HostName,
+			RoomName:    rec.RoomName,
+			TargetURL:   rec.TargetURL,
+			Status:      "skipped",
+			Message:     "未配置 Telegram 发送目标",
+			FileSize:    rec.FileSize,
+			CreatedAt:   createdAt,
+			FinishedAt:  createdAt,
+		}); err != nil {
+			log.Printf("保存发送队列任务失败: %v", err)
 		}
 	}
 }
@@ -381,16 +380,15 @@ func (s *Server) ensureStageTask(queue string, rec *store.Recording) (int64, err
 	})
 }
 
-func (s *Server) syncPendingStageTasks(settings store.Settings) error {
+func (s *Server) syncPendingStageTasks() error {
 	recordings, err := s.st.UnfinishedRecordings(500)
 	if err != nil {
 		return err
 	}
 	for index := range recordings {
 		rec := recordings[index]
-		effective := s.effectiveSettings(settings, rec)
 		queue := "send"
-		if rec.Status == "pending" && effective.ConvertToMP4 {
+		if rec.Status == "pending" && len(rec.Outputs) == 0 {
 			queue = "convert"
 		}
 		if _, err := s.ensureStageTask(queue, &rec); err != nil {
@@ -585,7 +583,13 @@ func (s *Server) convertLoop() {
 			found := false
 			for _, candidate := range recordings {
 				effective := s.effectiveSettings(settings, candidate)
-				if !effective.ConvertToMP4 {
+				if len(candidate.Outputs) > 0 {
+					if _, err := s.ensureStageTask("send", &candidate); err != nil {
+						log.Printf("创建发送任务失败: %v", err)
+					}
+					continue
+				}
+				if !s.tg.Status(s.ctx, candidate.TelegramAccountID).Authorized {
 					continue
 				}
 				if until, blocked := s.convertBlockedUntil(candidate.ID); blocked && now.Before(until) {
@@ -626,47 +630,51 @@ func (s *Server) runConvertTask(rec store.Recording, taskRowID int64, settings s
 		s.removeConvertTask(rec.ID)
 		s.triggerConvert()
 	}()
-	convertedPath, err := s.convertRecording(rec, settings)
+	outputs, converted, err := s.convertRecording(rec, settings)
 	finishedAt := time.Now().Unix()
-	if err != nil {
-		if s.ctx.Err() != nil {
-			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
-			_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
-			return
-		}
-		errMsg := fmt.Sprintf("转为 MP4 失败: %v", err)
-		if settings.ConvertFailureAction == store.ConvertFailureQueue {
-			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", errMsg, 0)
-			_ = s.st.UpdateQueueTask(taskRowID, "queued", errMsg, 0)
-			s.setConvertBlocked(rec.ID, time.Now().Add(convertRetryDelay))
-			return
-		}
-		log.Printf("转为 MP4 失败, 发送原文件: %s: %s", rec.FileName, errMsg)
-		if err := s.st.UpdateQueueTask(taskRowID, "failed", errMsg, finishedAt); err != nil {
-			log.Printf("更新转码队列任务失败: %v", err)
-		}
-		_ = s.st.MarkRecordingReady(rec.ID)
-		if _, err := s.ensureStageTask("send", &rec); err != nil {
-			log.Printf("创建发送任务失败: %v", err)
-		}
-		s.triggerSend()
+	if s.ctx.Err() != nil {
+		removeOutputs(outputs)
+		_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
+		_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
 		return
 	}
-	if err := s.st.SetRecordingConverted(rec.ID, convertedPath); err != nil {
-		_ = os.Remove(convertedPath)
-		errMsg := "保存转码结果失败: " + err.Error()
+	if err != nil {
+		log.Printf("转为 MP4 失败, 发送原始分片: %s: %v", rec.FileName, err)
+	}
+	var saveErr error
+	if converted {
+		saveErr = s.st.SetRecordingConverted(rec.ID, outputs)
+	} else {
+		saveErr = s.st.MarkRecordingReady(rec.ID, outputs)
+	}
+	if saveErr != nil {
+		if converted {
+			removeOutputs(outputs)
+		}
+		errMsg := "保存转码结果失败: " + saveErr.Error()
 		_ = s.st.UpdateRecordingStatus(rec.ID, "pending", errMsg, 0)
 		_ = s.st.UpdateQueueTask(taskRowID, "queued", errMsg, 0)
 		s.setConvertBlocked(rec.ID, time.Now().Add(convertRetryDelay))
-		log.Printf("保存转码结果失败: %v", err)
+		log.Printf("保存转码结果失败: %v", saveErr)
 		return
 	}
-	if settings.AutoDeleteOriginalAfterConvert && rec.FilePath != "" && rec.FilePath != convertedPath {
-		if err := removeFile(rec.FilePath); err != nil {
-			log.Printf("删除原始文件失败: %s: %v", rec.FilePath, err)
+	if converted && settings.AutoDeleteOriginalAfterConvert {
+		for _, file := range rec.Files {
+			if err := removeFile(file.Path); err != nil {
+				log.Printf("删除原始文件失败: %s: %v", file.Path, err)
+			}
 		}
 	}
-	if err := s.st.UpdateQueueTask(taskRowID, "completed", "", finishedAt); err != nil {
+	queueStatus := "completed"
+	queueMessage := ""
+	if err != nil {
+		queueStatus = "failed"
+		queueMessage = fmt.Sprintf("转为 MP4 失败, 已发送原始分片: %v", err)
+	} else if !converted {
+		queueStatus = "skipped"
+		queueMessage = "未检测到 FFmpeg, 已发送原始分片"
+	}
+	if err := s.st.UpdateQueueTask(taskRowID, queueStatus, queueMessage, finishedAt); err != nil {
 		log.Printf("更新转码队列任务失败: %v", err)
 	}
 	if _, err := s.ensureStageTask("send", &rec); err != nil {
@@ -675,22 +683,65 @@ func (s *Server) runConvertTask(rec store.Recording, taskRowID int64, settings s
 	s.triggerSend()
 }
 
-func (s *Server) convertRecording(rec store.Recording, settings store.Settings) (string, error) {
+func (s *Server) convertRecording(rec store.Recording, settings store.Settings) ([]store.RecordingOutput, bool, error) {
+	files := rec.Files
+	if len(files) == 0 && rec.FilePath != "" {
+		files = []store.RecordingFile{{Path: rec.FilePath, Size: rec.FileSize}}
+	}
 	ffmpegPath, err := ffmpeg.Resolve(s.ctx, settings.FFmpegPath)
 	if err != nil {
-		return "", err
+		if errors.Is(err, ffmpeg.ErrNotFound) {
+			return originalOutputs(files), false, nil
+		}
+		return originalOutputs(files), false, err
 	}
 	outDir := filepath.Join(s.dataDir, "converted")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return "", fmt.Errorf("创建 MP4 目录失败: %w", err)
+		return originalOutputs(files), false, fmt.Errorf("创建 MP4 目录失败: %w", err)
 	}
-	base := strings.TrimSuffix(filepath.Base(rec.FilePath), filepath.Ext(rec.FilePath)) + ".mp4"
-	outPath := filepath.Join(outDir, fmt.Sprintf("%d-%s", rec.ID, base))
-	if err := ffmpeg.ConvertToMP4(s.ctx, ffmpegPath, rec.FilePath, outPath); err != nil {
-		_ = os.Remove(outPath)
-		return "", err
+	premium := s.tg.Status(s.ctx, rec.TelegramAccountID).Premium
+	outputs := make([]store.RecordingOutput, 0, len(files))
+	for index := 0; index < len(files); {
+		end := index + 1
+		if premium && end < len(files) {
+			end++
+		}
+		inputPaths := make([]string, 0, end-index)
+		for _, file := range files[index:end] {
+			inputPaths = append(inputPaths, file.Path)
+		}
+		outPath := filepath.Join(outDir, fmt.Sprintf("%d-%03d-%03d.mp4", rec.ID, index+1, end))
+		if err := ffmpeg.ConcatToMP4(s.ctx, ffmpegPath, inputPaths, outPath); err != nil {
+			_ = os.Remove(outPath)
+			removeOutputs(outputs)
+			return originalOutputs(files), false, err
+		}
+		info, err := os.Stat(outPath)
+		if err != nil {
+			removeOutputs(outputs)
+			_ = os.Remove(outPath)
+			return originalOutputs(files), false, fmt.Errorf("读取转换结果失败: %w", err)
+		}
+		outputs = append(outputs, store.RecordingOutput{Path: outPath, Size: info.Size()})
+		index = end
 	}
-	return outPath, nil
+	return outputs, true, nil
+}
+
+func originalOutputs(files []store.RecordingFile) []store.RecordingOutput {
+	outputs := make([]store.RecordingOutput, 0, len(files))
+	for _, file := range files {
+		outputs = append(outputs, store.RecordingOutput{Path: file.Path, Size: file.Size, Original: true})
+	}
+	return outputs
+}
+
+func removeOutputs(outputs []store.RecordingOutput) {
+	for _, output := range outputs {
+		if !output.Original {
+			_ = removeFile(output.Path)
+		}
+	}
 }
 
 func (s *Server) sendLoop() {
@@ -726,7 +777,7 @@ func (s *Server) sendLoop() {
 			found := false
 			for _, candidate := range recordings {
 				effective := s.effectiveSettings(settings, candidate)
-				if candidate.Status == "pending" && effective.ConvertToMP4 {
+				if candidate.Status == "pending" && len(candidate.Outputs) == 0 {
 					continue
 				}
 				rec = candidate
@@ -799,14 +850,21 @@ func (s *Server) runSendTask(rec store.Recording, taskRowID int64, settings stor
 	if err := s.st.UpdateQueueTask(taskRowID, "sent", "", now); err != nil {
 		log.Printf("更新发送队列任务失败: %v", err)
 	}
-	if settings.AutoDeleteConvertedAfterSend && rec.ConvertedPath != "" {
-		if err := removeFile(rec.ConvertedPath); err != nil {
-			log.Printf("删除转码文件失败: %s: %v", rec.ConvertedPath, err)
+	if settings.AutoDeleteConvertedAfterSend {
+		for _, output := range rec.Outputs {
+			if output.Original {
+				continue
+			}
+			if err := removeFile(output.Path); err != nil {
+				log.Printf("删除转码文件失败: %s: %v", output.Path, err)
+			}
 		}
 	}
-	if settings.AutoDeleteOriginalAfterSend && rec.FilePath != "" && rec.FilePath != rec.ConvertedPath {
-		if err := removeFile(rec.FilePath); err != nil {
-			log.Printf("删除原始文件失败: %s: %v", rec.FilePath, err)
+	if settings.AutoDeleteOriginalAfterSend {
+		for _, file := range rec.Files {
+			if err := removeFile(file.Path); err != nil {
+				log.Printf("删除原始文件失败: %s: %v", file.Path, err)
+			}
 		}
 	}
 }
@@ -822,25 +880,44 @@ func removeFile(path string) error {
 }
 
 func (s *Server) sendRecording(ctx context.Context, rec store.Recording, settings store.Settings) error {
-	sendPath := rec.FilePath
-	if rec.ConvertedPath != "" {
-		sendPath = rec.ConvertedPath
+	outputs := rec.Outputs
+	if len(outputs) == 0 {
+		outputs = originalOutputs(rec.Files)
 	}
-	caption := fmt.Sprintf("%s - %s\n%s", rec.HostName, rec.RoomName, filepath.Base(sendPath))
-	if strings.EqualFold(filepath.Ext(sendPath), ".mp4") {
-		var meta telegram.VideoMeta
-		if ffmpegPath, err := ffmpeg.Resolve(ctx, settings.FFmpegPath); err == nil {
-			if info, err := ffmpeg.ProbeVideo(ctx, ffmpegPath, sendPath); err == nil {
-				meta = telegram.VideoMeta{
-					Duration: info.Duration,
-					Width:    info.Width,
-					Height:   info.Height,
+	var ffmpegPath string
+	if path, err := ffmpeg.Resolve(ctx, settings.FFmpegPath); err == nil {
+		ffmpegPath = path
+	}
+	for index, output := range outputs {
+		if output.Sent {
+			continue
+		}
+		if output.Path == "" {
+			return errors.New("发送文件路径为空")
+		}
+		caption := fmt.Sprintf("%s - %s\n%s", rec.HostName, rec.RoomName, filepath.Base(output.Path))
+		if strings.EqualFold(filepath.Ext(output.Path), ".mp4") {
+			var meta telegram.VideoMeta
+			if ffmpegPath != "" {
+				if info, err := ffmpeg.ProbeVideo(ctx, ffmpegPath, output.Path); err == nil {
+					meta = telegram.VideoMeta{
+						Duration: info.Duration,
+						Width:    info.Width,
+						Height:   info.Height,
+					}
 				}
 			}
+			if err := s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, meta); err != nil {
+				return err
+			}
+		} else if err := s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption); err != nil {
+			return err
 		}
-		return s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, sendPath, caption, meta)
+		if err := s.st.MarkRecordingOutputSent(rec.ID, index); err != nil {
+			return fmt.Errorf("保存文件发送状态失败: %w", err)
+		}
 	}
-	return s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, sendPath, caption)
+	return nil
 }
 
 func (s *Server) cleanupLoop() {

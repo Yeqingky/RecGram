@@ -68,8 +68,6 @@ type telegramAccountDTO struct {
 }
 
 type settingsDTO struct {
-	ConvertToMP4                   bool   `json:"convert_to_mp4"`
-	ConvertFailureAction           string `json:"convert_failure_action"`
 	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
 	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 	MaxSendConcurrency             int    `json:"max_send_concurrency"`
@@ -401,14 +399,12 @@ func (s *Server) retryRecording(c *gin.Context) {
 		return
 	}
 	rec.Status = "pending"
-	if settings, err := s.st.GetSettings(); err == nil {
-		queue := "send"
-		if s.effectiveSettings(settings, rec).ConvertToMP4 {
-			queue = "convert"
-		}
-		if _, err := s.ensureStageTask(queue, &rec); err != nil {
-			log.Printf("创建重试队列任务失败: %v", err)
-		}
+	queue := "send"
+	if len(rec.Outputs) == 0 {
+		queue = "convert"
+	}
+	if _, err := s.ensureStageTask(queue, &rec); err != nil {
+		log.Printf("创建重试队列任务失败: %v", err)
 	}
 	s.clearConvertBlocked(id)
 	s.triggerQueues()
@@ -440,8 +436,6 @@ func (s *Server) getSettings(c *gin.Context) {
 
 func (s *Server) updateSettings(c *gin.Context) {
 	var req struct {
-		ConvertToMP4                   bool   `json:"convert_to_mp4"`
-		ConvertFailureAction           string `json:"convert_failure_action"`
 		MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
 		MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 		MaxSendConcurrency             int    `json:"max_send_concurrency"`
@@ -455,14 +449,6 @@ func (s *Server) updateSettings(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
-		return
-	}
-	action := strings.TrimSpace(req.ConvertFailureAction)
-	if action == "" {
-		action = store.ConvertFailureSendOriginal
-	}
-	if action != store.ConvertFailureSendOriginal && action != store.ConvertFailureQueue {
-		writeError(c, http.StatusBadRequest, errors.New("转码失败处理设置无效"))
 		return
 	}
 	if req.MaxRecordingConcurrency < 0 || req.MaxRecordingConcurrency > 16 {
@@ -509,8 +495,6 @@ func (s *Server) updateSettings(c *gin.Context) {
 		}
 	}
 	settings := store.Settings{
-		ConvertToMP4:                   req.ConvertToMP4,
-		ConvertFailureAction:           action,
 		MaxRecordingConcurrency:        req.MaxRecordingConcurrency,
 		MaxConvertConcurrency:          req.MaxConvertConcurrency,
 		MaxSendConcurrency:             req.MaxSendConcurrency,
@@ -535,13 +519,7 @@ func (s *Server) updateSettings(c *gin.Context) {
 }
 
 func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO {
-	action := settings.ConvertFailureAction
-	if action != store.ConvertFailureQueue {
-		action = store.ConvertFailureSendOriginal
-	}
 	dto := settingsDTO{
-		ConvertToMP4:                   settings.ConvertToMP4,
-		ConvertFailureAction:           action,
 		MaxRecordingConcurrency:        settings.MaxRecordingConcurrency,
 		MaxConvertConcurrency:          settings.MaxConvertConcurrency,
 		MaxSendConcurrency:             settings.MaxSendConcurrency,
@@ -594,16 +572,11 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 }
 
 func (s *Server) getTaskQueue(c *gin.Context) {
-	settings, err := s.st.GetSettings()
-	if err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
-	}
 	if err := s.syncRecordingQueueTasks(); err != nil {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
-	if err := s.syncPendingStageTasks(settings); err != nil {
+	if err := s.syncPendingStageTasks(); err != nil {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}

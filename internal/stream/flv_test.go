@@ -30,8 +30,12 @@ func TestParseStreamWritesFLV(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := filepath.Join(t.TempDir(), "out")
-	if _, err := Record(context.Background(), Source{URL: u}, base); err != nil {
+	paths, err := Record(context.Background(), Source{URL: u}, base)
+	if err != nil {
 		t.Fatalf("Record() error = %v", err)
+	}
+	if len(paths) != 1 || paths[0] != base+".flv" {
+		t.Fatalf("paths = %v, want [%q]", paths, base+".flv")
 	}
 	got, err := os.ReadFile(base + ".flv")
 	if err != nil {

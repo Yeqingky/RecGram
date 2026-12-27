@@ -69,12 +69,9 @@ export interface TelegramAccountPayload {
   phone: string;
 }
 
-export type ConvertFailureAction = 'send_original' | 'queue';
 export type TargetDisplayMode = 'name' | 'id';
 
 export interface Settings {
-  convert_to_mp4: boolean;
-  convert_failure_action: ConvertFailureAction;
   max_recording_concurrency: number;
   max_convert_concurrency: number;
   max_send_concurrency: number;
@@ -190,8 +187,6 @@ export const api = {
     }),
   getSettings: () => request<Settings>('/api/settings'),
   updateSettings: (payload: {
-    convert_to_mp4: boolean;
-    convert_failure_action: ConvertFailureAction;
     max_recording_concurrency: number;
     max_convert_concurrency: number;
     max_send_concurrency: number;

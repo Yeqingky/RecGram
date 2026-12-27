@@ -29,14 +29,14 @@ func TestRecordHLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := filepath.Join(t.TempDir(), "hls")
-	output, err := Record(context.Background(), Source{URL: u}, base)
+	parts, err := Record(context.Background(), Source{URL: u}, base)
 	if err != nil {
 		t.Fatalf("Record() error = %v", err)
 	}
-	if output != base+".ts" {
-		t.Fatalf("output = %q, want %q", output, base+".ts")
+	if len(parts) != 1 || parts[0] != base+".ts" {
+		t.Fatalf("parts = %v, want [%q]", parts, base+".ts")
 	}
-	data, err := os.ReadFile(output)
+	data, err := os.ReadFile(parts[0])
 	if err != nil {
 		t.Fatal(err)
 	}

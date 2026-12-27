@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -34,26 +35,42 @@ type Target struct {
 	TargetConfig
 }
 
-// Recording 表示一条录制文件记录.
+// RecordingFile 表示录制产生的一个原始分片文件.
+type RecordingFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+// RecordingOutput 表示要上传的最终文件.
+type RecordingOutput struct {
+	Path     string `json:"path"`
+	Size     int64  `json:"size,omitempty"`
+	Original bool   `json:"original,omitempty"`
+	Sent     bool   `json:"sent,omitempty"`
+}
+
+// Recording 表示一条录制记录.
 type Recording struct {
-	ID                int64  `json:"id"`
-	TargetURL         string `json:"target_url"`
-	LiveID            string `json:"live_id"`
-	Platform          string `json:"platform"`
-	HostName          string `json:"host_name"`
-	RoomName          string `json:"room_name"`
-	FilePath          string `json:"file_path"`
-	FileName          string `json:"file_name"`
-	FileSize          int64  `json:"file_size"`
-	Status            string `json:"status"`
-	Error             string `json:"error"`
-	TelegramAccountID int64  `json:"telegram_account_id"`
-	TelegramTargetID  int64  `json:"telegram_target_id"`
-	TelegramChat      string `json:"telegram_chat"`
-	CreatedAt         int64  `json:"created_at"`
-	UploadedAt        int64  `json:"uploaded_at"`
-	ConvertedPath     string `json:"converted_path,omitempty"`
-	TaskID            int64  `json:"task_id,omitempty"`
+	ID                int64             `json:"id"`
+	TargetURL         string            `json:"target_url"`
+	LiveID            string            `json:"live_id"`
+	Platform          string            `json:"platform"`
+	HostName          string            `json:"host_name"`
+	RoomName          string            `json:"room_name"`
+	FilePath          string            `json:"file_path"`
+	FileName          string            `json:"file_name"`
+	FileSize          int64             `json:"file_size"`
+	Files             []RecordingFile   `json:"files,omitempty"`
+	Outputs           []RecordingOutput `json:"outputs,omitempty"`
+	Status            string            `json:"status"`
+	Error             string            `json:"error"`
+	TelegramAccountID int64             `json:"telegram_account_id"`
+	TelegramTargetID  int64             `json:"telegram_target_id"`
+	TelegramChat      string            `json:"telegram_chat"`
+	CreatedAt         int64             `json:"created_at"`
+	UploadedAt        int64             `json:"uploaded_at"`
+	ConvertedPath     string            `json:"converted_path,omitempty"`
+	TaskID            int64             `json:"task_id,omitempty"`
 }
 
 // QueueHistory 表示队列任务与历史日志.
@@ -96,16 +113,8 @@ type TelegramTarget struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
-// 转码失败处理选项.
-const (
-	ConvertFailureSendOriginal = "send_original"
-	ConvertFailureQueue        = "queue"
-)
-
 // Settings 表示应用设置.
 type Settings struct {
-	ConvertToMP4                   bool   `json:"convert_to_mp4"`
-	ConvertFailureAction           string `json:"convert_failure_action"`
 	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
 	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 	MaxSendConcurrency             int    `json:"max_send_concurrency"`
@@ -159,9 +168,6 @@ CREATE TABLE IF NOT EXISTS targets (
 	enabled INTEGER NOT NULL DEFAULT 1,
 	telegram_account_id INTEGER NOT NULL DEFAULT 0,
 	telegram_target_id INTEGER NOT NULL DEFAULT 0,
-	convert_to_mp4 INTEGER NOT NULL DEFAULT -1,
-	convert_failure_action TEXT NOT NULL DEFAULT '',
-	max_convert_concurrency INTEGER NOT NULL DEFAULT 0,
 	monitor_interval_seconds INTEGER NOT NULL DEFAULT 0,
 	auto_delete_original_after_convert INTEGER NOT NULL DEFAULT -1,
 	auto_delete_converted_after_send INTEGER NOT NULL DEFAULT -1,
@@ -179,6 +185,8 @@ CREATE TABLE IF NOT EXISTS recordings (
 	file_path TEXT NOT NULL UNIQUE,
 	file_name TEXT NOT NULL,
 	file_size INTEGER NOT NULL DEFAULT 0,
+	files_json TEXT NOT NULL DEFAULT '',
+	outputs_json TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'skipped',
 	error TEXT NOT NULL DEFAULT '',
 	telegram_account_id INTEGER NOT NULL DEFAULT 0,
@@ -250,9 +258,6 @@ CREATE TABLE IF NOT EXISTS settings (
 	for _, col := range []struct{ table, name, definition string }{
 		{"targets", "telegram_account_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "telegram_target_id", "INTEGER NOT NULL DEFAULT 0"},
-		{"targets", "convert_to_mp4", "INTEGER NOT NULL DEFAULT -1"},
-		{"targets", "convert_failure_action", "TEXT NOT NULL DEFAULT ''"},
-		{"targets", "max_convert_concurrency", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "monitor_interval_seconds", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "auto_delete_original_after_convert", "INTEGER NOT NULL DEFAULT -1"},
 		{"targets", "auto_delete_converted_after_send", "INTEGER NOT NULL DEFAULT -1"},
@@ -261,6 +266,8 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"recordings", "telegram_target_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"recordings", "telegram_chat", "TEXT NOT NULL DEFAULT ''"},
 		{"recordings", "converted_path", "TEXT NOT NULL DEFAULT ''"},
+		{"recordings", "files_json", "TEXT NOT NULL DEFAULT ''"},
+		{"recordings", "outputs_json", "TEXT NOT NULL DEFAULT ''"},
 		{"recordings", "task_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"queue_history", "task_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"queue_history", "task_code", "TEXT NOT NULL DEFAULT ''"},
@@ -286,12 +293,6 @@ CREATE TABLE IF NOT EXISTS settings (
 func (s *Store) clearDefaultTargetOverrides() error {
 	settings, err := s.GetSettings()
 	if err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = -1, convert_failure_action = ''`); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`UPDATE targets SET max_convert_concurrency = 0`); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`UPDATE targets SET monitor_interval_seconds = 0 WHERE monitor_interval_seconds = ?`, settings.MonitorIntervalSeconds); err != nil {
@@ -505,7 +506,7 @@ func (s *Store) SetTargetConfig(id int64, config TargetConfig) (Target, error) {
 	if config.AutoDeleteOriginalAfterSend != nil {
 		autoDeleteOriginalAfterSend = boolInt(*config.AutoDeleteOriginalAfterSend)
 	}
-	res, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = -1, convert_failure_action = '', max_convert_concurrency = 0, monitor_interval_seconds = ?,
+	res, err := s.db.Exec(`UPDATE targets SET monitor_interval_seconds = ?,
 		auto_delete_original_after_convert = ?, auto_delete_converted_after_send = ?, auto_delete_original_after_send = ? WHERE id = ?`,
 		monitorInterval,
 		autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend, id)
@@ -527,12 +528,31 @@ func (s *Store) InsertRecording(rec Recording) (int64, bool, error) {
 	if rec.CreatedAt == 0 {
 		rec.CreatedAt = time.Now().Unix()
 	}
+	if len(rec.Files) == 0 && rec.FilePath != "" {
+		rec.Files = []RecordingFile{{Path: rec.FilePath, Size: rec.FileSize}}
+	}
+	if len(rec.Files) > 0 {
+		rec.FilePath = rec.Files[0].Path
+		rec.FileName = filepath.Base(rec.Files[0].Path)
+		rec.FileSize = 0
+		for _, file := range rec.Files {
+			rec.FileSize += file.Size
+		}
+	}
+	filesJSON, err := json.Marshal(rec.Files)
+	if err != nil {
+		return 0, false, err
+	}
+	outputsJSON, err := json.Marshal(rec.Outputs)
+	if err != nil {
+		return 0, false, err
+	}
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO recordings
-		(target_url, live_id, platform, host_name, room_name, file_path, file_name, file_size, status, error,
+		(target_url, live_id, platform, host_name, room_name, file_path, file_name, file_size, files_json, outputs_json, status, error,
 		 telegram_account_id, telegram_target_id, telegram_chat, created_at, uploaded_at, converted_path, task_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.TargetURL, rec.LiveID, rec.Platform, rec.HostName, rec.RoomName,
-		rec.FilePath, rec.FileName, rec.FileSize, rec.Status, rec.Error,
+		rec.FilePath, rec.FileName, rec.FileSize, string(filesJSON), string(outputsJSON), rec.Status, rec.Error,
 		rec.TelegramAccountID, rec.TelegramTargetID, rec.TelegramChat, rec.CreatedAt, rec.UploadedAt,
 		rec.ConvertedPath, rec.TaskID)
 	if err != nil {
@@ -553,14 +573,41 @@ func (s *Store) InsertRecording(rec Recording) (int64, bool, error) {
 }
 
 const recordingColumns = `id, target_url, live_id, platform, host_name, room_name, file_path, file_name, file_size,
-	status, error, telegram_account_id, telegram_target_id, telegram_chat, created_at, uploaded_at, converted_path, task_id`
+	files_json, outputs_json, status, error, telegram_account_id, telegram_target_id, telegram_chat, created_at, uploaded_at, converted_path, task_id`
 
 func scanRecording(scanner interface{ Scan(...any) error }) (Recording, error) {
 	var rec Recording
+	var filesJSON, outputsJSON string
 	err := scanner.Scan(&rec.ID, &rec.TargetURL, &rec.LiveID, &rec.Platform, &rec.HostName, &rec.RoomName,
-		&rec.FilePath, &rec.FileName, &rec.FileSize, &rec.Status, &rec.Error,
+		&rec.FilePath, &rec.FileName, &rec.FileSize, &filesJSON, &outputsJSON, &rec.Status, &rec.Error,
 		&rec.TelegramAccountID, &rec.TelegramTargetID, &rec.TelegramChat, &rec.CreatedAt, &rec.UploadedAt,
 		&rec.ConvertedPath, &rec.TaskID)
+	if err != nil {
+		return Recording{}, err
+	}
+	if filesJSON != "" {
+		if err := json.Unmarshal([]byte(filesJSON), &rec.Files); err != nil {
+			return Recording{}, fmt.Errorf("解析录制分片失败: %w", err)
+		}
+	}
+	if outputsJSON != "" {
+		if err := json.Unmarshal([]byte(outputsJSON), &rec.Outputs); err != nil {
+			return Recording{}, fmt.Errorf("解析录制输出失败: %w", err)
+		}
+	}
+	if len(rec.Files) == 0 && rec.FilePath != "" {
+		rec.Files = []RecordingFile{{Path: rec.FilePath, Size: rec.FileSize}}
+	}
+	if len(rec.Outputs) == 0 {
+		switch {
+		case rec.ConvertedPath != "":
+			rec.Outputs = []RecordingOutput{{Path: rec.ConvertedPath}}
+		case rec.Status == "ready" || rec.Status == "sent":
+			for _, file := range rec.Files {
+				rec.Outputs = append(rec.Outputs, RecordingOutput{Path: file.Path, Size: file.Size, Original: true})
+			}
+		}
+	}
 	return rec, err
 }
 
@@ -610,7 +657,9 @@ func (s *Store) UnfinishedRecordings(limit int) ([]Recording, error) {
 
 // ResetUploadingRecordings 将中断的转码或发送任务恢复为待处理.
 func (s *Store) ResetUploadingRecordings() error {
-	_, err := s.db.Exec(`UPDATE recordings SET status = 'pending', error = '', converted_path = '' WHERE status IN ('converting', 'uploading')`)
+	_, err := s.db.Exec(`UPDATE recordings
+		SET status = CASE WHEN status = 'uploading' THEN 'ready' ELSE 'pending' END, error = ''
+		WHERE status IN ('converting', 'uploading')`)
 	return err
 }
 
@@ -625,27 +674,57 @@ func (s *Store) RecoverInterruptedQueueTasks(now int64) error {
 	return err
 }
 
-// UpdateRecordingStatus 更新录制记录任务状态, 同时清理临时转码结果.
+// UpdateRecordingStatus 更新录制记录任务状态.
 func (s *Store) UpdateRecordingStatus(id int64, status, errMsg string, uploadedAt int64) error {
-	_, err := s.db.Exec(`UPDATE recordings SET status = ?, error = ?, uploaded_at = ?, converted_path = '' WHERE id = ?`, status, errMsg, uploadedAt, id)
+	_, err := s.db.Exec(`UPDATE recordings SET status = ?, error = ?, uploaded_at = ? WHERE id = ?`, status, errMsg, uploadedAt, id)
 	return err
 }
 
 // SetRecordingConverted 保存转码结果并将记录置为待发送.
-func (s *Store) SetRecordingConverted(id int64, convertedPath string) error {
-	_, err := s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', converted_path = ?, uploaded_at = 0 WHERE id = ?`, convertedPath, id)
+func (s *Store) SetRecordingConverted(id int64, outputs []RecordingOutput) error {
+	outputsJSON, err := json.Marshal(outputs)
+	if err != nil {
+		return err
+	}
+	convertedPath := ""
+	if len(outputs) > 0 && !outputs[0].Original {
+		convertedPath = outputs[0].Path
+	}
+	_, err = s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = ?, uploaded_at = 0 WHERE id = ?`, string(outputsJSON), convertedPath, id)
 	return err
 }
 
-// MarkRecordingReady 将未转码或转码失败后发送原文件的记录置为待发送.
-func (s *Store) MarkRecordingReady(id int64) error {
-	_, err := s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', converted_path = '', uploaded_at = 0 WHERE id = ?`, id)
+// MarkRecordingReady 保存原始分片输出并将记录置为待发送.
+func (s *Store) MarkRecordingReady(id int64, outputs []RecordingOutput) error {
+	outputsJSON, err := json.Marshal(outputs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = '', uploaded_at = 0 WHERE id = ?`, string(outputsJSON), id)
+	return err
+}
+
+// MarkRecordingOutputSent 保存单个上传输出已发送的状态.
+func (s *Store) MarkRecordingOutputSent(id int64, index int) error {
+	rec, err := s.GetRecording(id)
+	if err != nil {
+		return err
+	}
+	if index < 0 || index >= len(rec.Outputs) {
+		return errors.New("录制输出索引无效")
+	}
+	rec.Outputs[index].Sent = true
+	outputsJSON, err := json.Marshal(rec.Outputs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE recordings SET outputs_json = ? WHERE id = ?`, string(outputsJSON), id)
 	return err
 }
 
 // RetryRecording 将失败或跳过的记录重新设为待处理, 并更新发送目标快照.
 func (s *Store) RetryRecording(id, accountID, targetID int64, chat string) error {
-	res, err := s.db.Exec(`UPDATE recordings SET status = 'pending', error = '', converted_path = '', uploaded_at = 0,
+	res, err := s.db.Exec(`UPDATE recordings SET status = 'pending', error = '', uploaded_at = 0,
 		telegram_account_id = ?, telegram_target_id = ?, telegram_chat = ?
 		WHERE id = ? AND status IN ('failed', 'skipped')`, accountID, targetID, chat, id)
 	if err != nil {
@@ -1233,13 +1312,12 @@ func (s *Store) ClearTelegramSession(accountID int64) error {
 
 // GetSettings 读取应用设置.
 func (s *Store) GetSettings() (Settings, error) {
-	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('convert_to_mp4', 'convert_failure_action', 'max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send')`)
+	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send')`)
 	if err != nil {
 		return Settings{}, err
 	}
 	defer rows.Close()
 	settings := Settings{
-		ConvertFailureAction:    ConvertFailureSendOriginal,
 		MaxRecordingConcurrency: 0,
 		MaxConvertConcurrency:   1,
 		MaxSendConcurrency:      0,
@@ -1253,14 +1331,6 @@ func (s *Store) GetSettings() (Settings, error) {
 			return Settings{}, err
 		}
 		switch key {
-		case "convert_to_mp4":
-			settings.ConvertToMP4 = value == "1"
-		case "convert_failure_action":
-			if value == ConvertFailureQueue {
-				settings.ConvertFailureAction = ConvertFailureQueue
-			} else {
-				settings.ConvertFailureAction = ConvertFailureSendOriginal
-			}
 		case "max_recording_concurrency":
 			if n, err := strconv.Atoi(value); err == nil && n >= 0 {
 				settings.MaxRecordingConcurrency = n
@@ -1310,14 +1380,6 @@ func (s *Store) SaveSettings(settings Settings) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	convertValue := "0"
-	if settings.ConvertToMP4 {
-		convertValue = "1"
-	}
-	action := settings.ConvertFailureAction
-	if action != ConvertFailureQueue {
-		action = ConvertFailureSendOriginal
-	}
 	recordingConcurrency := settings.MaxRecordingConcurrency
 	if recordingConcurrency < 0 {
 		recordingConcurrency = 0
@@ -1348,12 +1410,6 @@ func (s *Store) SaveSettings(settings Settings) error {
 	}
 	const upsert = `INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-	if _, err := tx.Exec(upsert, "convert_to_mp4", convertValue); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(upsert, "convert_failure_action", action); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(upsert, "max_recording_concurrency", strconv.Itoa(recordingConcurrency)); err != nil {
 		return err
 	}

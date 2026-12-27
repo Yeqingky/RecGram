@@ -26,9 +26,11 @@ type hlsMediaPlaylist struct {
 	endList        bool
 }
 
-func recordHLS(ctx context.Context, src Source, basePath string, onStart func(path string)) (string, error) {
+const maxHLSHeaderSize = 64 << 20
+
+func recordHLS(ctx context.Context, src Source, basePath string, onStart func(path string)) ([]string, error) {
 	if src.URL == nil {
-		return "", errors.New("直播流地址为空")
+		return nil, errors.New("直播流地址为空")
 	}
 	client := &http.Client{}
 	mediaURL := src.URL
@@ -47,34 +49,27 @@ func recordHLS(ctx context.Context, src Source, basePath string, onStart func(pa
 		playlist, err = fetchMediaPlaylist(ctx, client, src, mediaURL)
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	ext := detectHLSExtension(playlist)
-	output := basePath + ext
-	if onStart != nil {
-		onStart(output)
-	}
-	file, err := os.OpenFile(output, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-	if err != nil {
-		return output, err
-	}
-	defer file.Close()
+	writer := newSegmentWriter(basePath, ext, PartSizeLimit, onStart)
+	defer writer.Close()
 
 	var lastSequence int64 = -1
 	writtenMap := ""
 	failures := 0
 	for {
 		if ctx.Err() != nil {
-			return output, nil
+			return writer.Paths(), nil
 		}
 		if playlist.mapURI != "" && playlist.mapURI != writtenMap {
 			data, err := fetchBytes(ctx, client, src, playlist.mapURI)
 			if err != nil {
-				return output, fmt.Errorf("下载 HLS 初始化分片失败: %w", err)
+				return writer.Paths(), fmt.Errorf("下载 HLS 初始化分片失败: %w", err)
 			}
-			if err := writeAll(file, data); err != nil {
-				return output, err
+			if err := writer.SetHeader(data); err != nil {
+				return writer.Paths(), err
 			}
 			writtenMap = playlist.mapURI
 		}
@@ -82,17 +77,21 @@ func recordHLS(ctx context.Context, src Source, basePath string, onStart func(pa
 			if segment.sequence <= lastSequence {
 				continue
 			}
-			data, err := fetchSegment(ctx, client, src, segment.uri)
+			segmentPath, segmentSize, err := fetchSegment(ctx, client, src, segment.uri, filepath.Dir(basePath))
 			if err != nil {
-				return output, fmt.Errorf("下载 HLS 分片失败: %w", err)
+				return writer.Paths(), fmt.Errorf("下载 HLS 分片失败: %w", err)
 			}
-			if err := writeAll(file, data); err != nil {
-				return output, err
+			writeErr := writer.WriteFile(segmentPath, segmentSize)
+			if err := os.Remove(segmentPath); err != nil {
+				writeErr = errors.Join(writeErr, err)
+			}
+			if writeErr != nil {
+				return writer.Paths(), writeErr
 			}
 			lastSequence = segment.sequence
 		}
 		if playlist.endList {
-			return output, nil
+			return writer.Paths(), nil
 		}
 		wait := time.Duration(playlist.targetDuration*500) * time.Millisecond
 		if wait < time.Second {
@@ -105,14 +104,14 @@ func recordHLS(ctx context.Context, src Source, basePath string, onStart func(pa
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return output, nil
+			return writer.Paths(), nil
 		case <-timer.C:
 		}
 		next, err := fetchMediaPlaylist(ctx, client, src, mediaURL)
 		if err != nil {
 			failures++
 			if failures >= 3 {
-				return output, err
+				return writer.Paths(), err
 			}
 			continue
 		}
@@ -254,30 +253,59 @@ func fetchPlaylistBody(ctx context.Context, client *http.Client, src Source, pla
 	return content, finalURL, nil
 }
 
-func fetchSegment(ctx context.Context, client *http.Client, src Source, rawURL string) ([]byte, error) {
+func fetchSegment(ctx context.Context, client *http.Client, src Source, rawURL, tempDir string) (string, int64, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		data, err := fetchBytes(ctx, client, src, u.String())
-		if err == nil {
-			return data, nil
+		file, err := os.CreateTemp(tempDir, ".hls-segment-*.tmp")
+		if err != nil {
+			return "", 0, err
 		}
+		tempPath := file.Name()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err == nil {
+			applyHeaders(req, src)
+			var resp *http.Response
+			resp, err = client.Do(req)
+			if err == nil {
+				if resp.StatusCode != http.StatusOK {
+					err = fmt.Errorf("HTTP %d", resp.StatusCode)
+				} else {
+					var size int64
+					size, err = io.Copy(file, resp.Body)
+					if closeErr := resp.Body.Close(); err == nil {
+						err = closeErr
+					}
+					if err == nil {
+						err = file.Close()
+						if err == nil {
+							return tempPath, size, nil
+						}
+					}
+				}
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		_ = file.Close()
+		_ = os.Remove(tempPath)
 		lastErr = err
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return "", 0, ctx.Err()
 		}
 		timer := time.NewTimer(time.Duration(attempt+1) * 300 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return "", 0, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return nil, lastErr
+	return "", 0, lastErr
 }
 
 func fetchBytes(ctx context.Context, client *http.Client, src Source, rawURL string) ([]byte, error) {
@@ -298,7 +326,14 @@ func fetchBytes(ctx context.Context, client *http.Client, src Source, rawURL str
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHLSHeaderSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxHLSHeaderSize {
+		return nil, fmt.Errorf("HLS 初始化分片超过大小上限 %d", maxHLSHeaderSize)
+	}
+	return data, nil
 }
 
 func applyHeaders(req *http.Request, src Source) {
@@ -369,19 +404,4 @@ func parseAttributeInt(line, key string) int {
 		return 0
 	}
 	return n
-}
-
-func writeAll(writer io.Writer, data []byte) error {
-	written := 0
-	for written < len(data) {
-		n, err := writer.Write(data[written:])
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		written += n
-	}
-	return nil
 }
