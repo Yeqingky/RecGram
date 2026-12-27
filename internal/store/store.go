@@ -91,6 +91,13 @@ type QueueHistory struct {
 	FinishedAt  int64  `json:"finished_at"`
 }
 
+// Auth 表示本地管理员登录凭据.
+type Auth struct {
+	Username      string
+	PasswordHash  string
+	SessionSecret string
+}
+
 // TelegramAccount 表示一个 Telegram 机器人或用户账号.
 type TelegramAccount struct {
 	ID         int64  `json:"id"`
@@ -303,6 +310,14 @@ CREATE TABLE IF NOT EXISTS telegram_sessions (
 CREATE TABLE IF NOT EXISTS settings (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_auth (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	username TEXT NOT NULL,
+	password_hash TEXT NOT NULL,
+	session_secret TEXT NOT NULL,
+	created_at INTEGER NOT NULL
 );
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -1478,6 +1493,21 @@ func (s *Store) SaveTelegramSession(accountID int64, fingerprint string, data []
 // ClearTelegramSession 清除指定账号的 Telegram 会话.
 func (s *Store) ClearTelegramSession(accountID int64) error {
 	_, err := s.db.Exec(`DELETE FROM telegram_sessions WHERE account_id = ?`, accountID)
+	return err
+}
+
+// GetAuth 读取本地管理员登录凭据.
+func (s *Store) GetAuth() (Auth, error) {
+	var auth Auth
+	err := s.db.QueryRow(`SELECT username, password_hash, session_secret FROM admin_auth WHERE id = 1`).
+		Scan(&auth.Username, &auth.PasswordHash, &auth.SessionSecret)
+	return auth, err
+}
+
+// CreateAuth 保存首次启动生成的管理员登录凭据.
+func (s *Store) CreateAuth(auth Auth) error {
+	_, err := s.db.Exec(`INSERT INTO admin_auth (id, username, password_hash, session_secret, created_at) VALUES (1, ?, ?, ?, ?)`,
+		auth.Username, auth.PasswordHash, auth.SessionSecret, time.Now().Unix())
 	return err
 }
 

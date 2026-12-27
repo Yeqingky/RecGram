@@ -1,4 +1,9 @@
 import { expect, test } from '@playwright/test';
+import { login } from './auth';
+
+test.beforeEach(async ({ page }) => {
+  await login(page);
+});
 
 test('任务队列空状态与标签页切换', async ({ page }) => {
   await page.goto('/tasks');

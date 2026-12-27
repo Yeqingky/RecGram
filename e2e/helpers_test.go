@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 	"github.com/Yeqingky/RecGram/internal/store"
 )
 
+const e2eAdminPassword = "RecGramE2e123456"
+
 func TestMain(m *testing.M) {
 	gin.SetMode(gin.ReleaseMode)
 	gin.DefaultWriter = io.Discard
@@ -28,12 +31,14 @@ func TestMain(m *testing.M) {
 }
 
 type testApp struct {
-	t       *testing.T
-	dataDir string
-	store   *store.Store
-	server  *server.Server
-	http    *httptest.Server
-	once    sync.Once
+	t        *testing.T
+	dataDir  string
+	store    *store.Store
+	server   *server.Server
+	http     *httptest.Server
+	client   *http.Client
+	password string
+	once     sync.Once
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -43,6 +48,7 @@ func newTestApp(t *testing.T) *testApp {
 
 func newTestAppAt(t *testing.T, dataDir string) *testApp {
 	t.Helper()
+	t.Setenv("RECGRAM_ADMIN_PASSWORD", e2eAdminPassword)
 	st, err := store.Open(filepath.Join(dataDir, "recgram.db"))
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
@@ -53,9 +59,36 @@ func newTestAppAt(t *testing.T, dataDir string) *testApp {
 		t.Fatalf("初始化测试服务失败: %v", err)
 	}
 	hs := httptest.NewServer(srv.Handler())
-	app := &testApp{t: t, dataDir: dataDir, store: st, server: srv, http: hs}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		hs.Close()
+		srv.Close()
+		_ = st.Close()
+		t.Fatalf("创建 Cookie Jar 失败: %v", err)
+	}
+	app := &testApp{
+		t:        t,
+		dataDir:  dataDir,
+		store:    st,
+		server:   srv,
+		http:     hs,
+		client:   &http.Client{Transport: hs.Client().Transport, Jar: jar},
+		password: e2eAdminPassword,
+	}
 	t.Cleanup(app.close)
+	app.login()
 	return app
+}
+
+func (a *testApp) login() {
+	a.t.Helper()
+	status, data := a.request(http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin",
+		"password": a.password,
+	})
+	if status != http.StatusOK {
+		a.t.Fatalf("测试登录失败: status=%d body=%s", status, data)
+	}
 }
 
 func (a *testApp) close() {
@@ -69,6 +102,12 @@ func (a *testApp) close() {
 }
 
 func (a *testApp) request(method, path string, body any) (int, []byte) {
+	a.t.Helper()
+	status, _, data := a.requestWithClient(a.client, method, path, body)
+	return status, data
+}
+
+func (a *testApp) requestWithClient(client *http.Client, method, path string, body any) (int, http.Header, []byte) {
 	a.t.Helper()
 	var reader io.Reader
 	if body != nil {
@@ -85,7 +124,7 @@ func (a *testApp) request(method, path string, body any) (int, []byte) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := a.http.Client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		a.t.Fatalf("%s %s 请求失败: %v", method, path, err)
 	}
@@ -94,7 +133,7 @@ func (a *testApp) request(method, path string, body any) (int, []byte) {
 	if err != nil {
 		a.t.Fatalf("读取响应失败: %v", err)
 	}
-	return resp.StatusCode, data
+	return resp.StatusCode, resp.Header, data
 }
 
 func (a *testApp) mustJSON(method, path string, body any, wantStatus int, out any) []byte {
@@ -120,7 +159,7 @@ func (a *testApp) sseEvents(path string) (<-chan string, func()) {
 		if err != nil {
 			return
 		}
-		resp, err := a.http.Client().Do(req)
+		resp, err := a.client.Do(req)
 		if err != nil {
 			return
 		}

@@ -41,6 +41,7 @@ type Server struct {
 	queueMetaSnapshot        []byte
 	queueDynamicMetaSnapshot []byte
 	queueMetaVersion         int64
+	auth                     authCredentials
 	wg                       sync.WaitGroup
 	queueSyncMu              sync.Mutex
 
@@ -75,6 +76,15 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		sendProgress:   make(map[int64]queueSendProgressDTO),
 		convertBlocked: make(map[int64]time.Time),
 	}
+	auth, initialPassword, created, err := ensureAuth(st)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if created {
+		log.Printf("首次启动登录账号: 用户名: %s, 密码: %s", auth.username, initialPassword)
+	}
+	s.auth = auth
 	rec, err := recorder.NewManager(recorder.Options{
 		OutputDir: filepath.Join(dataDir, "recordings"),
 		Interval:  interval,

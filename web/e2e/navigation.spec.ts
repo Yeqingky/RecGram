@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
+import { login } from './auth';
 
 test('导航与页面切换', async ({ page }) => {
-  await page.goto('/');
+  await login(page);
   await expect(page).toHaveURL(/\/targets$/);
   await expect(
     page.getByRole('heading', { name: '监听目标', exact: true }),

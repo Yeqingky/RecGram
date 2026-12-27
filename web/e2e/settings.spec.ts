@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { login } from './auth';
 
 const defaultSettings = {
   max_recording_concurrency: 0,
@@ -16,6 +17,7 @@ const defaultSettings = {
 };
 
 test('设置页保存并持久化各项配置', async ({ page }) => {
+  await login(page);
   await page.goto('/settings');
   await expect(
     page.getByRole('heading', { name: '设置', exact: true }),

@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test';
+import { login } from './auth';
 
 test('Telegram 账号弹窗校验与增删流程', async ({ page }) => {
+  await login(page);
   await page.goto('/telegram');
   await expect(
     page.getByRole('heading', { name: 'Telegram', exact: true }),

@@ -93,6 +93,11 @@ export interface Settings {
 
 export type QueueKey = 'recording' | 'convert' | 'send';
 
+export interface AuthStatus {
+  authenticated: boolean;
+  username?: string;
+}
+
 export interface QueueSendProgress {
   sent_files: number;
   total_files: number;
@@ -173,6 +178,9 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
   }
   const data = await response.json().catch(() => null);
   if (!response.ok) {
+    if (response.status === 401 && input !== '/api/auth/login') {
+      window.dispatchEvent(new Event('recgram-unauthorized'));
+    }
     const message =
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error?: string }).error)
@@ -183,6 +191,12 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+  login: (username: string, password: string) =>
+    request<{ username: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
   listTargets: () => request<Target[]>('/api/targets'),
   addTarget: (url: string) =>
     request<Target>('/api/targets', {

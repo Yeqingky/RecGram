@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { login } from './auth';
 
 let streamServer: Server;
 let streamURL = '';
@@ -25,6 +26,7 @@ test.afterAll(async () => {
 });
 
 test('监听目标添加、启停、配置与删除', async ({ page }) => {
+  await login(page);
   await page.goto('/targets');
   await expect(
     page.getByRole('heading', { name: '监听目标', exact: true }),

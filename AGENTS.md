@@ -34,7 +34,8 @@
 
 ## 接口
 
-- `GET /api/health`: 返回 `{"status":"ok"}`.
+- `GET /api/health`: 返回 `{"status":"ok"}`, 无需登录.
+- `POST /api/auth/login`, `GET /api/auth/status`: 管理员登录与登录状态查询, 登录成功设置有效期 30 天的 `recgram_session` HttpOnly Cookie; 除健康检查与这两个接口外, 所有 `/api` 路由均需携带有效 Cookie.
 - `GET /api/events/targets`: SSE 每 5 秒推送一次监听目标列表及主播、房间与运行状态快照, 连接建立时立即推送一次, 监听目标新增、编辑、启停与删除后立即推送.
 - `GET /api/events/task-queue`: SSE 仅推送进行中与排队中任务的动态字段 (`queue_task_id`、`state`、`status`、`error`、`file_size`、`finished_at`、`retryable`、`send_progress`) 及 `meta_version`, 不包含历史任务和文件名等静态字段; 前端通过 `GET /api/task-queue` 获取静态元数据与历史任务, 并在 `meta_version` 变化时重新拉取; 每秒轮询只构建进行中与排队中的轻量动态队列, 不执行队列同步、历史查询与关联历史重试判断.
 - `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的 `monitor_interval_seconds` 与自动清理覆盖项 `auto_delete_original_after_convert`、`auto_delete_converted_after_send`、`auto_delete_original_after_send`.
@@ -61,7 +62,8 @@
 - 监听间隔默认 30 秒; 设置页的"监听默认配置" (监听间隔、自动清理) 是监听目标的默认配置; 每个目标仅把与默认值不同的覆盖项存入数据库, 相同值不落库, 未覆盖的选项跟随当前默认值; 可在监听目标操作列的编辑弹窗中单独修改.
 - 复制代码保持来源说明, 上游更新时手动比对并替换所需改动, 不整体引入上游模块.
 - 数据库使用 SQLite (WAL, `synchronous=FULL`), 运行数据默认在 `./data/`, 不提交.
-- 后端路由统一使用 `/api` 前缀; 前端请求统一使用 `/api` 路径.
+- 后端路由统一使用 `/api` 前缀; 前端请求统一使用 `/api` 路径; 未登录时前端显示登录页.
+- 首次启动在日志中打印登录凭据: 用户名固定为 `admin`, 密码为随机 14~18 位大小写字母与数字混合字符串; 凭据与 Cookie 签名密钥持久化在 `admin_auth` 表, 密码保存 bcrypt 哈希, 后续启动不再打印密码; 测试可通过 `RECGRAM_ADMIN_PASSWORD` 在首次启动时覆盖随机密码.
 - 每个监听目标可关联一个 Telegram 账号及其一个发送目标; 录制结束后按该关联入队发送.
 - Telegram 发送目标支持 @username、t.me 链接和 -100... 数字会话 ID; 机器人数字频道 ID 通过 `channels.getChannels` 解析 access_hash; 发送目标会解析并展示频道/群组名称.
 - Telegram 账号状态使用圆点心跳样式 (已登录绿色, 未登录橙色); 账号信息默认显示 `@用户名`, 悬停显示用户 ID, 会员账号显示 `Premium` 气泡; 添加与编辑账号弹窗不因点击空白区域关闭; 普通用户账号登录验证在添加/编辑账号弹窗中进行, 新建用户账号保存后保持弹窗以便继续验证, 发送验证码按钮位于手机号输入框右侧.
