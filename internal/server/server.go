@@ -359,12 +359,10 @@ func (s *Server) ensureStageTask(queue string, rec *store.Recording) (int64, err
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	other := "send"
 	if queue == "send" {
-		other = "convert"
-	}
-	if err := s.st.DeleteUnfinishedQueueTasks(other, rec.ID); err != nil {
-		return 0, err
+		if err := s.st.DeleteUnfinishedQueueTasks("convert", rec.ID); err != nil {
+			return 0, err
+		}
 	}
 	return s.st.CreateQueueTask(store.QueueHistory{
 		Queue:       queue,

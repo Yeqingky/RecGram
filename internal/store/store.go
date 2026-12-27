@@ -722,22 +722,54 @@ func (s *Store) MarkRecordingOutputSent(id int64, index int) error {
 	return err
 }
 
-// RetryRecording 将失败或跳过的记录重新设为待处理, 并更新发送目标快照.
-func (s *Store) RetryRecording(id, accountID, targetID int64, chat string) error {
-	res, err := s.db.Exec(`UPDATE recordings SET status = 'pending', error = '', uploaded_at = 0,
+// RetryRecording 将失败或跳过的记录重新设为待处理, 更新发送目标快照,
+// 并复用指定的 (未指定时为最近一条) 失败或未发送的发送队列任务行, 将其重置为排队中.
+func (s *Store) RetryRecording(id, accountID, targetID int64, chat string, queueTaskID int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE recordings SET status = 'pending', error = '', uploaded_at = 0,
 		telegram_account_id = ?, telegram_target_id = ?, telegram_chat = ?
 		WHERE id = ? AND status IN ('failed', 'skipped')`, accountID, targetID, chat, id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if affected == 0 {
-		return sql.ErrNoRows
+		return 0, sql.ErrNoRows
 	}
-	return nil
+	var taskRowID int64
+	if queueTaskID > 0 {
+		err = tx.QueryRow(`SELECT id FROM queue_history
+			WHERE id = ? AND queue = 'send' AND recording_id = ? AND status IN ('failed', 'skipped')`,
+			queueTaskID, id).Scan(&taskRowID)
+	} else {
+		err = tx.QueryRow(`SELECT id FROM queue_history
+			WHERE queue = 'send' AND recording_id = ? AND status IN ('failed', 'skipped')
+			ORDER BY id DESC LIMIT 1`, id).Scan(&taskRowID)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if queueTaskID > 0 && taskRowID == 0 {
+		return 0, sql.ErrNoRows
+	}
+	if taskRowID > 0 {
+		if _, err := tx.Exec(`UPDATE queue_history
+			SET status = 'queued', message = '', finished_at = 0, created_at = ?
+			WHERE id = ?`, time.Now().Unix(), taskRowID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return taskRowID, nil
 }
 
 const queueHistoryColumns = `id, queue, task_id, task_code, recording_id, file_name, host_name, room_name, target_url, status, message, file_size, created_at, finished_at`

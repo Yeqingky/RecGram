@@ -59,9 +59,9 @@ export default function TaskQueuePage() {
   }, [refresh]);
 
   const handleRetry = async (item: QueueTaskItem) => {
-    setRetryingId(item.id);
+    setRetryingId(item.queue_task_id);
     try {
-      await api.retryRecording(item.id);
+      await api.retryRecording(item.id, item.queue_task_id);
       toast.success('已重新加入发送队列');
       await refresh();
     } catch (error) {
@@ -147,7 +147,7 @@ export default function TaskQueuePage() {
               if (!item.retryable) {
                 return null;
               }
-              const retrying = retryingId === item.id;
+              const retrying = retryingId === item.queue_task_id;
               return (
                 <Button
                   variant="ghost"

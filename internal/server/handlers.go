@@ -86,21 +86,22 @@ type settingsDTO struct {
 }
 
 type queueTaskDTO struct {
-	Key        string `json:"key"`
-	ID         int64  `json:"id"`
-	Queue      string `json:"queue"`
-	State      string `json:"state"`
-	TaskCode   string `json:"task_code"`
-	FileName   string `json:"file_name"`
-	HostName   string `json:"host_name"`
-	RoomName   string `json:"room_name"`
-	TargetURL  string `json:"target_url"`
-	Status     string `json:"status"`
-	Error      string `json:"error,omitempty"`
-	FileSize   int64  `json:"file_size,omitempty"`
-	CreatedAt  int64  `json:"created_at,omitempty"`
-	FinishedAt int64  `json:"finished_at,omitempty"`
-	Retryable  bool   `json:"retryable,omitempty"`
+	Key         string `json:"key"`
+	ID          int64  `json:"id"`
+	QueueTaskID int64  `json:"queue_task_id"`
+	Queue       string `json:"queue"`
+	State       string `json:"state"`
+	TaskCode    string `json:"task_code"`
+	FileName    string `json:"file_name"`
+	HostName    string `json:"host_name"`
+	RoomName    string `json:"room_name"`
+	TargetURL   string `json:"target_url"`
+	Status      string `json:"status"`
+	Error       string `json:"error,omitempty"`
+	FileSize    int64  `json:"file_size,omitempty"`
+	CreatedAt   int64  `json:"created_at,omitempty"`
+	FinishedAt  int64  `json:"finished_at,omitempty"`
+	Retryable   bool   `json:"retryable,omitempty"`
 }
 
 type queueDTO struct {
@@ -376,6 +377,15 @@ func (s *Server) retryRecording(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("记录 ID 无效"))
 		return
 	}
+	var req struct {
+		QueueTaskID int64 `json:"queue_task_id"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+			return
+		}
+	}
 	rec, err := s.st.GetRecording(id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -390,7 +400,8 @@ func (s *Server) retryRecording(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.st.RetryRecording(id, accountID, targetID, chatID); err != nil {
+	taskRowID, err := s.st.RetryRecording(id, accountID, targetID, chatID, req.QueueTaskID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusBadRequest, errors.New("当前记录状态不支持重试"))
 			return
@@ -399,12 +410,18 @@ func (s *Server) retryRecording(c *gin.Context) {
 		return
 	}
 	rec.Status = "pending"
-	queue := "send"
-	if len(rec.Outputs) == 0 {
-		queue = "convert"
-	}
-	if _, err := s.ensureStageTask(queue, &rec); err != nil {
-		log.Printf("创建重试队列任务失败: %v", err)
+	if taskRowID == 0 {
+		queue := "send"
+		if len(rec.Outputs) == 0 {
+			queue = "convert"
+		}
+		if _, err := s.ensureStageTask(queue, &rec); err != nil {
+			log.Printf("创建重试队列任务失败: %v", err)
+		}
+	} else if len(rec.Outputs) == 0 {
+		if _, err := s.ensureStageTask("convert", &rec); err != nil {
+			log.Printf("创建重试转码任务失败: %v", err)
+		}
 	}
 	s.clearConvertBlocked(id)
 	s.triggerQueues()
@@ -696,20 +713,21 @@ func (s *Server) queueTaskHistoryToDTO(task store.QueueHistory) queueTaskDTO {
 		}
 	}
 	dto := queueTaskDTO{
-		Key:        fmt.Sprintf("%s-%d-%s", task.Queue, task.ID, state),
-		ID:         task.RecordingID,
-		Queue:      task.Queue,
-		State:      state,
-		TaskCode:   code,
-		FileName:   task.FileName,
-		HostName:   task.HostName,
-		RoomName:   task.RoomName,
-		TargetURL:  task.TargetURL,
-		Status:     task.Status,
-		Error:      task.Message,
-		FileSize:   task.FileSize,
-		CreatedAt:  task.CreatedAt,
-		FinishedAt: task.FinishedAt,
+		Key:         fmt.Sprintf("%s-%d-%s", task.Queue, task.ID, state),
+		ID:          task.RecordingID,
+		QueueTaskID: task.ID,
+		Queue:       task.Queue,
+		State:       state,
+		TaskCode:    code,
+		FileName:    task.FileName,
+		HostName:    task.HostName,
+		RoomName:    task.RoomName,
+		TargetURL:   task.TargetURL,
+		Status:      task.Status,
+		Error:       task.Message,
+		FileSize:    task.FileSize,
+		CreatedAt:   task.CreatedAt,
+		FinishedAt:  task.FinishedAt,
 	}
 	if task.Queue == "send" && state == "history" &&
 		(task.Status == "failed" || task.Status == "skipped") && task.RecordingID > 0 {

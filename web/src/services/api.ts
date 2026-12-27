@@ -94,6 +94,7 @@ export type QueueKey = 'recording' | 'convert' | 'send';
 export interface QueueTaskItem {
   key: string;
   id: number;
+  queue_task_id: number;
   queue: QueueKey;
   state: 'active' | 'queued' | 'history';
   task_code: string;
@@ -181,9 +182,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getTaskQueue: () => request<TaskQueue>('/api/task-queue'),
-  retryRecording: (id: number) =>
+  retryRecording: (id: number, queueTaskId: number) =>
     request<{ status: string }>(`/api/recordings/${id}/retry`, {
       method: 'POST',
+      body: JSON.stringify({ queue_task_id: queueTaskId }),
     }),
   getSettings: () => request<Settings>('/api/settings'),
   updateSettings: (payload: {
