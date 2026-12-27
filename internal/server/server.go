@@ -95,6 +95,9 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 	if err := st.RecoverInterruptedQueueTasks(time.Now().Unix()); err != nil {
 		log.Printf("重置队列任务状态失败: %v", err)
 	}
+	if err := cleanupConvertTempFiles(filepath.Join(dataDir, "converted")); err != nil {
+		log.Printf("清理转码临时文件失败: %v", err)
+	}
 	s.setupRouter()
 	s.wg.Add(3)
 	go func() {
@@ -714,16 +717,32 @@ func (s *Server) convertRecording(rec store.Recording, settings store.Settings) 
 			inputPaths = append(inputPaths, file.Path)
 		}
 		outPath := filepath.Join(outDir, fmt.Sprintf("%d-%03d-%03d.mp4", rec.ID, index+1, end))
-		if err := ffmpeg.ConcatToMP4(s.ctx, ffmpegPath, inputPaths, outPath); err != nil {
-			_ = os.Remove(outPath)
+		tempFile, err := os.CreateTemp(outDir, fmt.Sprintf(".part-%d-%03d-%03d-*.mp4", rec.ID, index+1, end))
+		if err != nil {
+			removeOutputs(outputs)
+			return originalOutputs(files), false, fmt.Errorf("创建转码临时文件失败: %w", err)
+		}
+		tempPath := tempFile.Name()
+		if err := tempFile.Close(); err != nil {
+			_ = os.Remove(tempPath)
+			removeOutputs(outputs)
+			return originalOutputs(files), false, fmt.Errorf("创建转码临时文件失败: %w", err)
+		}
+		if err := ffmpeg.ConcatToMP4(s.ctx, ffmpegPath, inputPaths, tempPath); err != nil {
+			_ = os.Remove(tempPath)
 			removeOutputs(outputs)
 			return originalOutputs(files), false, err
 		}
-		info, err := os.Stat(outPath)
+		info, err := os.Stat(tempPath)
 		if err != nil {
+			_ = os.Remove(tempPath)
 			removeOutputs(outputs)
-			_ = os.Remove(outPath)
 			return originalOutputs(files), false, fmt.Errorf("读取转换结果失败: %w", err)
+		}
+		if err := finalizeConvertedFile(tempPath, outPath); err != nil {
+			_ = os.Remove(tempPath)
+			removeOutputs(outputs)
+			return originalOutputs(files), false, fmt.Errorf("保存转换结果失败: %w", err)
 		}
 		outputs = append(outputs, store.RecordingOutput{Path: outPath, Size: info.Size()})
 		index = end
@@ -745,6 +764,52 @@ func removeOutputs(outputs []store.RecordingOutput) {
 			_ = removeFile(output.Path)
 		}
 	}
+}
+
+func finalizeConvertedFile(tempPath, outPath string) error {
+	file, err := os.OpenFile(tempPath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, outPath); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(outPath)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
+}
+
+func cleanupConvertTempFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".part-") && !(strings.HasPrefix(name, ".concat-") && strings.HasSuffix(name, ".txt")) {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("删除转码临时文件失败: %s: %v", path, err)
+		}
+	}
+	return nil
 }
 
 func (s *Server) sendLoop() {
