@@ -18,6 +18,8 @@
 - `web/pnpm-workspace.yaml`: pnpm 12 的 `allowBuilds` 配置.
 - `e2e/`: 后端端到端测试, 使用临时 SQLite 与 `httptest` 启动完整服务.
 - `web/e2e/` 与 `web/playwright.config.ts`: Playwright 浏览器端到端测试, 自动启动隔离后端与 Vite 开发服务器.
+- `Dockerfile` 与 `.dockerignore`: 多阶段构建后端 Docker 镜像, 支持 `linux/amd64` 与 `linux/arm64`.
+- `.github/workflows/release.yml`: 推送 `v*` tag 触发发布, 提取 `CHANGELOG.md` 对应版本内容创建 GitHub Release, 构建四平台二进制并推送多架构镜像到 GHCR.
 
 ## 常用命令
 
@@ -75,3 +77,4 @@
 - 前端状态标签只用于异常或需关注状态, 普通状态使用文本; 表格加载使用骨架屏; 表格统一使用分页, 默认每页 20 条, 可选 10/20/50/100, 最大 100 条 (任务关联弹窗不显示分页); 横向滚动容器统一使用共享 `ScrollContainer` 组件, 支持平滑的 Shift + 滚轮横向滚动; 左侧导航固定于视口高度, 设置页右侧目录固定于视口, 主内容区独立滚动并隐藏右侧滚动条; 弹窗内操作使用内联确认, 不嵌套弹窗; 弹窗内容保持固定定位与合成层稳定, 避免入场动画结束后出现像素位移.
 - 前端使用 pnpm 管理依赖, 不提交 `node_modules` 和构建产物.
 - 端到端测试分为后端 `e2e/` Go 测试与前端 `web/e2e/` Playwright 测试; Playwright 测试自动启动使用临时 `DATA_DIR` 的后端 (`18080`) 与 Vite (`18000`), 可通过 `RECGRAM_E2E_BACKEND_PORT` / `RECGRAM_E2E_FRONTEND_PORT` 覆盖端口, 发送进度浮层通过模拟任务队列 SSE 验证.
+- 发布通过推送 `vX.Y.Z` tag 触发 `.github/workflows/release.yml`; 版本段落必须位于 `CHANGELOG.md` 且标题与 tag 一致, Release 内容直接提取对应版本段落, 二进制产物覆盖 `linux`/`windows` 的 `amd64`/`arm64`, Docker 镜像推送至 `ghcr.io/<owner>/<repo>` 并覆盖 `linux/amd64` 与 `linux/arm64`.

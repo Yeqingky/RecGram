@@ -1,0 +1,12 @@
+.git
+.github
+data
+RecGram
+*.exe
+web/node_modules
+web/dist
+web/.vite
+web/test-results
+web/playwright-report
+e2e
+web/e2e

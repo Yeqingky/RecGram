@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.0-rc.1
+## v0.1.0
 
 - 初始化 Go 1.27.5 + Gin 后端与 `web/` 前端, 前端使用 pnpm, React, Vite, React Router, Tailwind CSS 与 shadcn/ui.
 - 前端引入 `lucide-react` 作为基础图标库.
@@ -66,3 +66,4 @@
 - 服务启动时清理录制目录残留的 `.hls-segment-*.tmp` 临时文件.
 - 新增 Cookie 登录鉴权: 除健康检查与登录接口外所有 `/api` 路由均校验 `recgram_session` Cookie, 有效期 30 天; 未登录时前端显示登录页.
 - 首次启动生成固定用户名 `admin` 与随机 14~18 位大小写字母加数字混合密码并在日志中打印一次; 密码以 bcrypt 哈希持久化, Cookie 签名密钥同步持久化, 后续启动沿用已有凭据不重复打印.
+- 新增 GitHub Actions 发布工作流: 推送 `v*` tag 自动从 `CHANGELOG.md` 提取对应版本文本发布 GitHub Release, 构建 `linux`/`windows` 的 `amd64`/`arm64` 二进制文件并推送 `amd64`/`arm64` Docker 镜像.
