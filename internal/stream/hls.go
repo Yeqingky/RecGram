@@ -28,7 +28,7 @@ type hlsMediaPlaylist struct {
 
 const maxHLSHeaderSize = 64 << 20
 
-func recordHLS(ctx context.Context, src Source, basePath string, onStart func(path string)) ([]string, error) {
+func recordHLS(ctx context.Context, src Source, basePath string, partSizeLimit int64, onStart func(path string)) ([]string, error) {
 	if src.URL == nil {
 		return nil, errors.New("直播流地址为空")
 	}
@@ -53,7 +53,7 @@ func recordHLS(ctx context.Context, src Source, basePath string, onStart func(pa
 	}
 
 	ext := detectHLSExtension(playlist)
-	writer := newSegmentWriter(basePath, ext, PartSizeLimit, onStart)
+	writer := newSegmentWriter(basePath, ext, partSizeLimit, onStart)
 	defer writer.Close()
 
 	var lastSequence int64 = -1

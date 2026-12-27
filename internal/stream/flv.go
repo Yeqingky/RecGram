@@ -28,7 +28,7 @@ var (
 )
 
 // recordFLV 从直播流地址拉取 FLV 数据, 接近上限时优先在关键帧处分片.
-func recordFLV(ctx context.Context, source Source, basePath string, onStart func(path string)) ([]string, error) {
+func recordFLV(ctx context.Context, source Source, basePath string, partSizeLimit int64, onStart func(path string)) ([]string, error) {
 	if source.URL == nil {
 		return nil, errors.New("直播流地址为空")
 	}
@@ -65,7 +65,7 @@ func recordFLV(ctx context.Context, source Source, basePath string, onStart func
 		return nil, err
 	}
 
-	writer := newRollingFile(basePath, ".flv", PartSizeLimit, onStart)
+	writer := newRollingFile(basePath, ".flv", partSizeLimit, onStart)
 	defer writer.close()
 	fileHeader := append(append([]byte(nil), header...), 0, 0, 0, 0)
 	if err := writer.openNew(); err != nil {

@@ -71,12 +71,13 @@ type Options struct {
 
 // Manager 管理监听目标及其录制循环.
 type Manager struct {
-	outputDir string
-	interval  time.Duration
-	onRecord  func(RecordingEvent)
-	newLive   LiveFactory
-	ctx       context.Context
-	cancel    context.CancelFunc
+	outputDir     string
+	interval      time.Duration
+	partSizeLimit int64
+	onRecord      func(RecordingEvent)
+	newLive       LiveFactory
+	ctx           context.Context
+	cancel        context.CancelFunc
 
 	mu      sync.Mutex
 	runners map[string]*runner
@@ -165,6 +166,22 @@ func (m *Manager) SetMaxRecordings(limit int) {
 	m.maxRecordings = limit
 	m.queueMu.Unlock()
 	m.wakeQueued()
+}
+
+// SetPartSizeLimit 设置录制分片大小上限.
+func (m *Manager) SetPartSizeLimit(limit int64) {
+	if limit <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.partSizeLimit = limit
+	m.mu.Unlock()
+}
+
+func (m *Manager) currentPartSizeLimit() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.partSizeLimit
 }
 
 // QueuedRecordingURLs 返回按顺序排队等待录制槽位的直播间地址.
@@ -603,6 +620,11 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 		finalErr = err
 		return
 	}
+	partSizeLimit := r.manager.currentPartSizeLimit()
+	if partSizeLimit <= 0 {
+		finalErr = errors.New("未配置分片大小上限")
+		return
+	}
 	r.mu.Lock()
 	r.preparing = false
 	r.recording = true
@@ -614,7 +636,7 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 		Format:  selected.Format,
 		Headers: selected.Headers,
 	}
-	paths, err := stream.RecordWithStart(recCtx, source, basePath, func(outputPath string) {
+	paths, err := stream.RecordWithStart(recCtx, source, basePath, partSizeLimit, func(outputPath string) {
 		r.mu.Lock()
 		r.fileName = filepath.Base(outputPath)
 		r.mu.Unlock()

@@ -8,9 +8,6 @@ import (
 	"os"
 )
 
-// PartSizeLimit 是单个录制分片的大小上限 (2000 MiB 的 90%).
-const PartSizeLimit int64 = 1800 * 1024 * 1024
-
 const (
 	tsPacketSize        int64 = 188
 	maxSegmentWriteSize       = 8 << 20
@@ -28,9 +25,6 @@ type rollingFile struct {
 }
 
 func newRollingFile(basePath, ext string, limit int64, onStart func(string)) *rollingFile {
-	if limit <= 0 {
-		limit = PartSizeLimit
-	}
 	return &rollingFile{
 		basePath: basePath,
 		ext:      ext,

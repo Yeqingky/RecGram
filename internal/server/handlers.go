@@ -72,6 +72,8 @@ type settingsDTO struct {
 	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 	MaxSendConcurrency             int    `json:"max_send_concurrency"`
 	QueueCleanupDays               int    `json:"queue_cleanup_days"`
+	Premium4GBUpload               bool   `json:"premium_4gb_upload"`
+	SingleFileSizePercent          int    `json:"single_file_size_percent"`
 	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
 	SendTargetDisplayMode          string `json:"send_target_display_mode"`
 	FFmpegPath                     string `json:"ffmpeg_path"`
@@ -457,6 +459,8 @@ func (s *Server) updateSettings(c *gin.Context) {
 		MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 		MaxSendConcurrency             int    `json:"max_send_concurrency"`
 		QueueCleanupDays               int    `json:"queue_cleanup_days"`
+		Premium4GBUpload               bool   `json:"premium_4gb_upload"`
+		SingleFileSizePercent          int    `json:"single_file_size_percent"`
 		MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
 		SendTargetDisplayMode          string `json:"send_target_display_mode"`
 		FFmpegPath                     string `json:"ffmpeg_path"`
@@ -488,6 +492,14 @@ func (s *Server) updateSettings(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("定期清理天数需在 1-365 之间"))
 		return
 	}
+	singleFileSizePercent := req.SingleFileSizePercent
+	if singleFileSizePercent == 0 {
+		singleFileSizePercent = store.DefaultSingleFileSizePercent
+	}
+	if singleFileSizePercent < store.MinSingleFileSizePercent || singleFileSizePercent > store.MaxSingleFileSizePercent {
+		writeError(c, http.StatusBadRequest, fmt.Errorf("单文件大小百分比需在 %d-%d 之间", store.MinSingleFileSizePercent, store.MaxSingleFileSizePercent))
+		return
+	}
 	monitorInterval := req.MonitorIntervalSeconds
 	if monitorInterval == 0 {
 		monitorInterval = 30
@@ -516,6 +528,8 @@ func (s *Server) updateSettings(c *gin.Context) {
 		MaxConvertConcurrency:          req.MaxConvertConcurrency,
 		MaxSendConcurrency:             req.MaxSendConcurrency,
 		QueueCleanupDays:               cleanupDays,
+		Premium4GBUpload:               req.Premium4GBUpload,
+		SingleFileSizePercent:          singleFileSizePercent,
 		MonitorIntervalSeconds:         monitorInterval,
 		SendTargetDisplayMode:          targetDisplayMode,
 		FFmpegPath:                     ffmpegPath,
@@ -528,6 +542,7 @@ func (s *Server) updateSettings(c *gin.Context) {
 		return
 	}
 	s.rec.SetMaxRecordings(settings.MaxRecordingConcurrency)
+	s.rec.SetPartSizeLimit(settings.SingleFileSizeLimitBytes())
 	s.rec.SetDefaultInterval(time.Duration(monitorInterval) * time.Second)
 	s.applyMonitorIntervals()
 	s.triggerQueues()
@@ -541,6 +556,8 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 		MaxConvertConcurrency:          settings.MaxConvertConcurrency,
 		MaxSendConcurrency:             settings.MaxSendConcurrency,
 		QueueCleanupDays:               settings.QueueCleanupDays,
+		Premium4GBUpload:               settings.Premium4GBUpload,
+		SingleFileSizePercent:          settings.SingleFileSizePercent,
 		MonitorIntervalSeconds:         settings.MonitorIntervalSeconds,
 		SendTargetDisplayMode:          settings.SendTargetDisplayMode,
 		FFmpegPath:                     settings.FFmpegPath,
@@ -565,6 +582,9 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 	}
 	if dto.QueueCleanupDays < 1 {
 		dto.QueueCleanupDays = 7
+	}
+	if dto.SingleFileSizePercent < store.MinSingleFileSizePercent || dto.SingleFileSizePercent > store.MaxSingleFileSizePercent {
+		dto.SingleFileSizePercent = store.DefaultSingleFileSizePercent
 	}
 	if dto.MonitorIntervalSeconds < 1 {
 		dto.MonitorIntervalSeconds = 30

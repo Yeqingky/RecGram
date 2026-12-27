@@ -76,6 +76,8 @@ export interface Settings {
   max_convert_concurrency: number;
   max_send_concurrency: number;
   queue_cleanup_days: number;
+  premium_4gb_upload: boolean;
+  single_file_size_percent: number;
   monitor_interval_seconds: number;
   send_target_display_mode: TargetDisplayMode;
   ffmpeg_path: string;
@@ -193,6 +195,8 @@ export const api = {
     max_convert_concurrency: number;
     max_send_concurrency: number;
     queue_cleanup_days: number;
+    premium_4gb_upload: boolean;
+    single_file_size_percent: number;
     monitor_interval_seconds: number;
     send_target_display_mode: TargetDisplayMode;
     ffmpeg_path: string;

@@ -113,18 +113,60 @@ type TelegramTarget struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+const (
+	// StandardFileSizeLimitBytes 是普通 Telegram 账号和 bot 的单文件上限.
+	StandardFileSizeLimitBytes int64 = 2000 * 1024 * 1024
+	// PremiumFileSizeLimitBytes 是开启大文件上传后单文件上限.
+	PremiumFileSizeLimitBytes int64 = 4000 * 1024 * 1024
+	// DefaultSingleFileSizePercent 是单文件大小默认百分比.
+	DefaultSingleFileSizePercent = 90
+	// MinSingleFileSizePercent 是单文件大小允许的最小百分比.
+	MinSingleFileSizePercent = 10
+	// MaxSingleFileSizePercent 是单文件大小允许的最大百分比.
+	MaxSingleFileSizePercent = 95
+)
+
 // Settings 表示应用设置.
 type Settings struct {
 	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
 	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
 	MaxSendConcurrency             int    `json:"max_send_concurrency"`
 	QueueCleanupDays               int    `json:"queue_cleanup_days"`
+	Premium4GBUpload               bool   `json:"premium_4gb_upload"`
+	SingleFileSizePercent          int    `json:"single_file_size_percent"`
 	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
 	SendTargetDisplayMode          string `json:"send_target_display_mode"`
 	FFmpegPath                     string `json:"ffmpeg_path"`
 	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
 	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
 	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
+}
+
+func normalizedSingleFileSizePercent(percent int) int {
+	if percent < MinSingleFileSizePercent || percent > MaxSingleFileSizePercent {
+		return DefaultSingleFileSizePercent
+	}
+	return percent
+}
+
+// SingleFileSizeLimitBytes 返回普通账号单文件目标和录制分片上限.
+func (s Settings) SingleFileSizeLimitBytes() int64 {
+	percent := normalizedSingleFileSizePercent(s.SingleFileSizePercent)
+	return StandardFileSizeLimitBytes * int64(percent) / 100
+}
+
+// AccountUploadLimitBytes 返回指定账号实际可上传的单文件上限.
+func (s Settings) AccountUploadLimitBytes(premium bool) int64 {
+	if premium && s.Premium4GBUpload {
+		return PremiumFileSizeLimitBytes
+	}
+	return StandardFileSizeLimitBytes
+}
+
+// SingleFileSizeLimitForAccountBytes 返回指定账号对应的单文件目标上限.
+func (s Settings) SingleFileSizeLimitForAccountBytes(premium bool) int64 {
+	percent := normalizedSingleFileSizePercent(s.SingleFileSizePercent)
+	return s.AccountUploadLimitBytes(premium) * int64(percent) / 100
 }
 
 // Store 封装 SQLite 数据访问.
@@ -1344,7 +1386,7 @@ func (s *Store) ClearTelegramSession(accountID int64) error {
 
 // GetSettings 读取应用设置.
 func (s *Store) GetSettings() (Settings, error) {
-	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send')`)
+	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'premium_4gb_upload', 'single_file_size_percent', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send')`)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -1354,6 +1396,8 @@ func (s *Store) GetSettings() (Settings, error) {
 		MaxConvertConcurrency:   1,
 		MaxSendConcurrency:      0,
 		QueueCleanupDays:        7,
+		Premium4GBUpload:        true,
+		SingleFileSizePercent:   DefaultSingleFileSizePercent,
 		MonitorIntervalSeconds:  30,
 		SendTargetDisplayMode:   "name",
 	}
@@ -1378,6 +1422,12 @@ func (s *Store) GetSettings() (Settings, error) {
 		case "queue_cleanup_days":
 			if n, err := strconv.Atoi(value); err == nil && n >= 1 {
 				settings.QueueCleanupDays = n
+			}
+		case "premium_4gb_upload":
+			settings.Premium4GBUpload = value == "1"
+		case "single_file_size_percent":
+			if n, err := strconv.Atoi(value); err == nil && n >= MinSingleFileSizePercent && n <= MaxSingleFileSizePercent {
+				settings.SingleFileSizePercent = n
 			}
 		case "monitor_interval_seconds":
 			if n, err := strconv.Atoi(value); err == nil && n >= 1 {
@@ -1428,6 +1478,7 @@ func (s *Store) SaveSettings(settings Settings) error {
 	if cleanupDays < 1 {
 		cleanupDays = 7
 	}
+	singleFileSizePercent := normalizedSingleFileSizePercent(settings.SingleFileSizePercent)
 	monitorInterval := settings.MonitorIntervalSeconds
 	if monitorInterval < 1 {
 		monitorInterval = 30
@@ -1452,6 +1503,12 @@ func (s *Store) SaveSettings(settings Settings) error {
 		return err
 	}
 	if _, err := tx.Exec(upsert, "queue_cleanup_days", strconv.Itoa(cleanupDays)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "premium_4gb_upload", boolString(settings.Premium4GBUpload)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "single_file_size_percent", strconv.Itoa(singleFileSizePercent)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(upsert, "monitor_interval_seconds", strconv.Itoa(monitorInterval)); err != nil {

@@ -3,10 +3,21 @@ package telegram
 import "testing"
 
 func TestFileSizeLimit(t *testing.T) {
-	if got := fileSizeLimit(false); got != 2000*1024*1024 {
-		t.Fatalf("fileSizeLimit(false) = %d, want 2000 MiB", got)
+	cases := []struct {
+		premium     bool
+		premium4GB  bool
+		expectedMiB int64
+	}{
+		{false, false, 2000},
+		{false, true, 2000},
+		{true, false, 2000},
+		{true, true, 4000},
 	}
-	if got := fileSizeLimit(true); got != 4000*1024*1024 {
-		t.Fatalf("fileSizeLimit(true) = %d, want 4000 MiB", got)
+	for _, tc := range cases {
+		got := fileSizeLimit(tc.premium, tc.premium4GB)
+		want := tc.expectedMiB * 1024 * 1024
+		if got != want {
+			t.Fatalf("fileSizeLimit(%v, %v) = %d, want %d MiB", tc.premium, tc.premium4GB, got, tc.expectedMiB)
+		}
 	}
 }

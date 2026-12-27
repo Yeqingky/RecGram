@@ -30,7 +30,7 @@ func TestParseStreamWritesFLV(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := filepath.Join(t.TempDir(), "out")
-	paths, err := Record(context.Background(), Source{URL: u}, base)
+	paths, err := Record(context.Background(), Source{URL: u}, base, 1<<30)
 	if err != nil {
 		t.Fatalf("Record() error = %v", err)
 	}

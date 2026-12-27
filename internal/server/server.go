@@ -77,6 +77,7 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 			rec.SetDefaultInterval(time.Duration(settings.MonitorIntervalSeconds) * time.Second)
 		}
 		rec.SetMaxRecordings(settings.MaxRecordingConcurrency)
+		rec.SetPartSizeLimit(settings.SingleFileSizeLimitBytes())
 	}
 	s.tg = telegram.NewService(ctx, st)
 	if accounts, err := st.ListTelegramAccounts(); err != nil {
@@ -698,10 +699,14 @@ func (s *Server) convertRecording(rec store.Recording, settings store.Settings) 
 		return originalOutputs(files), false, fmt.Errorf("创建 MP4 目录失败: %w", err)
 	}
 	premium := s.tg.Status(s.ctx, rec.TelegramAccountID).Premium
+	mergeEnabled := premium && settings.Premium4GBUpload
+	mergeLimit := settings.SingleFileSizeLimitForAccountBytes(premium)
 	outputs := make([]store.RecordingOutput, 0, len(files))
 	for index := 0; index < len(files); {
 		end := index + 1
-		if premium && end < len(files) {
+		groupSize := files[index].Size
+		if mergeEnabled && end < len(files) && groupSize+files[end].Size <= mergeLimit {
+			groupSize += files[end].Size
 			end++
 		}
 		inputPaths := make([]string, 0, end-index)

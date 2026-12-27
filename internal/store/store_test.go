@@ -100,6 +100,77 @@ func TestRetryRecordingReusesSelectedSendTask(t *testing.T) {
 	}
 }
 
+func TestSettingsSingleFileSize(t *testing.T) {
+	st := openTestStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取默认设置失败: %v", err)
+	}
+	if !settings.Premium4GBUpload || settings.SingleFileSizePercent != DefaultSingleFileSizePercent {
+		t.Fatalf("默认单文件大小设置错误: %+v", settings)
+	}
+	if got, want := settings.SingleFileSizeLimitBytes(), int64(1800*1024*1024); got != want {
+		t.Fatalf("默认普通账号目标分片上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := settings.SingleFileSizeLimitForAccountBytes(true), int64(3600*1024*1024); got != want {
+		t.Fatalf("Premium 账号目标分片上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := settings.AccountUploadLimitBytes(true), PremiumFileSizeLimitBytes; got != want {
+		t.Fatalf("Premium 账号实际上传上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := settings.AccountUploadLimitBytes(false), StandardFileSizeLimitBytes; got != want {
+		t.Fatalf("普通账号实际上传上限 = %d, 期望 %d", got, want)
+	}
+
+	settings.Premium4GBUpload = false
+	settings.SingleFileSizePercent = 80
+	if err := st.SaveSettings(settings); err != nil {
+		t.Fatalf("保存设置失败: %v", err)
+	}
+	loaded, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取设置失败: %v", err)
+	}
+	if loaded.Premium4GBUpload || loaded.SingleFileSizePercent != 80 {
+		t.Fatalf("保存后的单文件大小设置错误: %+v", loaded)
+	}
+	if got, want := loaded.SingleFileSizeLimitBytes(), int64(1600*1024*1024); got != want {
+		t.Fatalf("单文件大小 80%% 的分片上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := loaded.AccountUploadLimitBytes(true), StandardFileSizeLimitBytes; got != want {
+		t.Fatalf("关闭 Premium 4GB 后 Premium 账号上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := loaded.SingleFileSizeLimitForAccountBytes(true), int64(1600*1024*1024); got != want {
+		t.Fatalf("关闭 Premium 4GB 后 Premium 账号目标上限 = %d, 期望 %d", got, want)
+	}
+	loaded.Premium4GBUpload = true
+	if err := st.SaveSettings(loaded); err != nil {
+		t.Fatalf("重新开启 Premium 4GB 失败: %v", err)
+	}
+	loaded, err = st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取设置失败: %v", err)
+	}
+	if got, want := loaded.SingleFileSizeLimitBytes(), int64(1600*1024*1024); got != want {
+		t.Fatalf("开启 Premium 4GB 后普通账号分片上限 = %d, 期望 %d", got, want)
+	}
+	if got, want := loaded.SingleFileSizeLimitForAccountBytes(true), int64(3200*1024*1024); got != want {
+		t.Fatalf("开启 Premium 4GB 后 Premium 账号目标上限 = %d, 期望 %d", got, want)
+	}
+	if got := normalizedSingleFileSizePercent(MinSingleFileSizePercent); got != MinSingleFileSizePercent {
+		t.Fatalf("最小百分比应允许 %d, 实际为 %d", MinSingleFileSizePercent, got)
+	}
+	if got := normalizedSingleFileSizePercent(MaxSingleFileSizePercent); got != MaxSingleFileSizePercent {
+		t.Fatalf("最大百分比应允许 %d, 实际为 %d", MaxSingleFileSizePercent, got)
+	}
+	if got := normalizedSingleFileSizePercent(MaxSingleFileSizePercent + 1); got != DefaultSingleFileSizePercent {
+		t.Fatalf("超出上限应回退到默认 %d, 实际为 %d", DefaultSingleFileSizePercent, got)
+	}
+	if got := normalizedSingleFileSizePercent(MinSingleFileSizePercent - 1); got != DefaultSingleFileSizePercent {
+		t.Fatalf("低于下限应回退到默认 %d, 实际为 %d", DefaultSingleFileSizePercent, got)
+	}
+}
+
 func TestRetryRecordingFallsBackToLatestSendTask(t *testing.T) {
 	st := openTestStore(t)
 	recID := insertRetryTestRecording(t, st, "/tmp/retry-b.flv")

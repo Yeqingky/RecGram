@@ -25,12 +25,12 @@ import (
 )
 
 const (
-	standardFileSizeLimit = int64(2000 * 1024 * 1024)
-	premiumFileSizeLimit  = int64(4000 * 1024 * 1024)
+	standardFileSizeLimit = store.StandardFileSizeLimitBytes
+	premiumFileSizeLimit  = store.PremiumFileSizeLimitBytes
 )
 
-func fileSizeLimit(premium bool) int64 {
-	if premium {
+func fileSizeLimit(premium, premium4GB bool) int64 {
+	if premium && premium4GB {
 		return premiumFileSizeLimit
 	}
 	return standardFileSizeLimit
@@ -272,7 +272,11 @@ func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, 
 	if err != nil {
 		return err
 	}
-	limit := fileSizeLimit(authStatus.User != nil && authStatus.User.Premium)
+	settings, err := w.storage.store.GetSettings()
+	if err != nil {
+		return fmt.Errorf("读取单文件大小设置失败: %w", err)
+	}
+	limit := fileSizeLimit(authStatus.User != nil && authStatus.User.Premium, settings.Premium4GBUpload)
 	if info.Size() > limit {
 		return fmt.Errorf("文件超过 Telegram 单文件 %d MiB 限制", limit/(1024*1024))
 	}

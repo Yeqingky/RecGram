@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Switch } from '@/components/ui/switch';
 import {
   Tooltip,
   TooltipContent,
@@ -17,7 +18,7 @@ import {
   type Settings,
   type TargetDisplayMode,
 } from '@/services/api';
-import { errorMessage } from '@/utils/format';
+import { errorMessage, formatBytes } from '@/utils/format';
 import { cn } from '@/lib/utils';
 import { Loader2, Save } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -29,6 +30,8 @@ interface SettingsFormValues {
   max_convert_concurrency: number;
   max_send_concurrency: number;
   queue_cleanup_days: number;
+  premium_4gb_upload: boolean;
+  single_file_size_percent: number;
   monitor_interval_seconds: number;
   send_target_display_mode: TargetDisplayMode;
   ffmpeg_path: string;
@@ -38,6 +41,9 @@ interface SettingsFormValues {
 }
 
 type FfmpegMode = 'auto' | 'manual';
+
+const SINGLE_FILE_SIZE_MIN = 10;
+const SINGLE_FILE_SIZE_MAX = 95;
 
 const selectClassName =
   'flex h-8 w-40 rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30';
@@ -60,6 +66,8 @@ export default function SettingsPage() {
       max_convert_concurrency: 1,
       max_send_concurrency: 0,
       queue_cleanup_days: 7,
+      premium_4gb_upload: true,
+      single_file_size_percent: 90,
       monitor_interval_seconds: 30,
       send_target_display_mode: 'name',
       ffmpeg_path: '',
@@ -86,6 +94,8 @@ export default function SettingsPage() {
         max_convert_concurrency: data.max_convert_concurrency,
         max_send_concurrency: data.max_send_concurrency,
         queue_cleanup_days: data.queue_cleanup_days,
+        premium_4gb_upload: data.premium_4gb_upload,
+        single_file_size_percent: data.single_file_size_percent,
         monitor_interval_seconds: data.monitor_interval_seconds,
         send_target_display_mode: data.send_target_display_mode,
         ffmpeg_path: data.ffmpeg_path,
@@ -115,6 +125,8 @@ export default function SettingsPage() {
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
         max_send_concurrency: settings?.max_send_concurrency ?? 0,
         queue_cleanup_days: settings?.queue_cleanup_days ?? 7,
+        premium_4gb_upload: settings?.premium_4gb_upload ?? true,
+        single_file_size_percent: settings?.single_file_size_percent ?? 90,
         monitor_interval_seconds: settings?.monitor_interval_seconds ?? 30,
         send_target_display_mode: values.send_target_display_mode ?? 'name',
         ffmpeg_path: settings?.ffmpeg_path ?? '',
@@ -155,6 +167,11 @@ export default function SettingsPage() {
           Number(values.queue_cleanup_days),
           7,
         ),
+        premium_4gb_upload: Boolean(values.premium_4gb_upload),
+        single_file_size_percent: normalizeNumber(
+          Number(values.single_file_size_percent),
+          90,
+        ),
         monitor_interval_seconds: settings?.monitor_interval_seconds ?? 30,
         send_target_display_mode: settings?.send_target_display_mode ?? 'name',
         ffmpeg_path: ffmpegMode === 'manual' ? (values.ffmpeg_path ?? '') : '',
@@ -174,6 +191,11 @@ export default function SettingsPage() {
       form.setValue('max_convert_concurrency', data.max_convert_concurrency);
       form.setValue('max_send_concurrency', data.max_send_concurrency);
       form.setValue('queue_cleanup_days', data.queue_cleanup_days);
+      form.setValue('premium_4gb_upload', data.premium_4gb_upload);
+      form.setValue(
+        'single_file_size_percent',
+        data.single_file_size_percent,
+      );
       form.setValue('monitor_interval_seconds', data.monitor_interval_seconds);
       form.setValue('send_target_display_mode', data.send_target_display_mode);
       form.setValue('ffmpeg_path', data.ffmpeg_path);
@@ -205,6 +227,8 @@ export default function SettingsPage() {
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
         max_send_concurrency: settings?.max_send_concurrency ?? 0,
         queue_cleanup_days: settings?.queue_cleanup_days ?? 7,
+        premium_4gb_upload: settings?.premium_4gb_upload ?? true,
+        single_file_size_percent: settings?.single_file_size_percent ?? 90,
         monitor_interval_seconds: normalizeNumber(
           Number(values.monitor_interval_seconds),
           30,
@@ -231,6 +255,11 @@ export default function SettingsPage() {
       form.setValue('max_convert_concurrency', data.max_convert_concurrency);
       form.setValue('max_send_concurrency', data.max_send_concurrency);
       form.setValue('queue_cleanup_days', data.queue_cleanup_days);
+      form.setValue('premium_4gb_upload', data.premium_4gb_upload);
+      form.setValue(
+        'single_file_size_percent',
+        data.single_file_size_percent,
+      );
       form.setValue('monitor_interval_seconds', data.monitor_interval_seconds);
       form.setValue('send_target_display_mode', data.send_target_display_mode);
       form.setValue(
@@ -252,6 +281,24 @@ export default function SettingsPage() {
       setSaving(null);
     }
   });
+
+  const singleFileSizePercent = Number(
+    form.watch('single_file_size_percent'),
+  );
+  const singleFileSizeValid =
+    Number.isFinite(singleFileSizePercent) &&
+    singleFileSizePercent >= SINGLE_FILE_SIZE_MIN &&
+    singleFileSizePercent <= SINGLE_FILE_SIZE_MAX;
+  const standardEstimatedFileSize = singleFileSizeValid
+    ? formatBytes(
+        (2000 * 1024 * 1024 * singleFileSizePercent) / 100,
+      )
+    : '-';
+  const premiumEstimatedFileSize = singleFileSizeValid
+    ? formatBytes(
+        (4000 * 1024 * 1024 * singleFileSizePercent) / 100,
+      )
+    : '-';
 
   const autoCleanupValues: AutoCleanupValues = {
     auto_delete_original_after_convert: form.watch(
@@ -509,6 +556,63 @@ export default function SettingsPage() {
                             />
                             <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-sm text-muted-foreground">
                               天
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="rounded-lg border">
+                    <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
+                      单文件大小
+                    </div>
+                    <div className="p-4">
+                      <div className="flex flex-col gap-4 px-1">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="flex flex-col gap-1">
+                            <Label htmlFor="premium-4gb-upload">
+                              Premium 大文件上传
+                            </Label>
+                            <p className="text-xs text-muted-foreground">
+                              {`开启后 Telegram Premium 账号可上传最大 4GB 单文件, 当前预估: ${premiumEstimatedFileSize}; 关闭后统一按 2GB 限制.`}
+                            </p>
+                          </div>
+                          <Controller
+                            control={form.control}
+                            name="premium_4gb_upload"
+                            render={({ field }) => (
+                              <Switch
+                                id="premium-4gb-upload"
+                                checked={Boolean(field.value)}
+                                onCheckedChange={field.onChange}
+                              />
+                            )}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="flex flex-col gap-1">
+                            <Label htmlFor="single-file-size-percent">
+                              单文件大小
+                            </Label>
+                            <p className="text-xs text-muted-foreground">
+                              {`占普通账号 2GB 上传上限的百分比 (${SINGLE_FILE_SIZE_MIN}-${SINGLE_FILE_SIZE_MAX}), 当前预估: ${standardEstimatedFileSize}.`}
+                            </p>
+                          </div>
+                          <div className="relative w-40 shrink-0">
+                            <Input
+                              id="single-file-size-percent"
+                              type="number"
+                              min={SINGLE_FILE_SIZE_MIN}
+                              max={SINGLE_FILE_SIZE_MAX}
+                              step={1}
+                              required
+                              className="pr-8"
+                              {...form.register('single_file_size_percent', {
+                                valueAsNumber: true,
+                              })}
+                            />
+                            <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-sm text-muted-foreground">
+                              %
                             </span>
                           </div>
                         </div>
