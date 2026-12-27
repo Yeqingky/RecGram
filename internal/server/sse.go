@@ -7,11 +7,53 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+type queueTaskDynamicDTO struct {
+	QueueTaskID  int64                 `json:"queue_task_id"`
+	State        string                `json:"state"`
+	Status       string                `json:"status"`
+	Error        string                `json:"error,omitempty"`
+	FileSize     int64                 `json:"file_size,omitempty"`
+	FinishedAt   int64                 `json:"finished_at,omitempty"`
+	Retryable    bool                  `json:"retryable,omitempty"`
+	SendProgress *queueSendProgressDTO `json:"send_progress,omitempty"`
+}
+
+type queueDynamicDTO struct {
+	Active []queueTaskDynamicDTO `json:"active"`
+	Queued []queueTaskDynamicDTO `json:"queued"`
+}
+
+type taskQueueEventDTO struct {
+	MetaVersion  int64                            `json:"meta_version"`
+	Recording    queueDynamicDTO                  `json:"recording"`
+	Convert      queueDynamicDTO                  `json:"convert"`
+	Send         queueDynamicDTO                  `json:"send"`
+	Associations map[string][]queueTaskDynamicDTO `json:"associations"`
+}
+
+type queueTaskMetaDTO struct {
+	QueueTaskID int64  `json:"queue_task_id"`
+	ID          int64  `json:"id"`
+	Queue       string `json:"queue"`
+	TaskCode    string `json:"task_code"`
+	FileName    string `json:"file_name"`
+	HostName    string `json:"host_name"`
+	RoomName    string `json:"room_name"`
+	TargetURL   string `json:"target_url"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type taskQueueMetaStateDTO struct {
+	Tasks   []queueTaskMetaDTO `json:"tasks"`
+	History map[string][]int64 `json:"history"`
+}
 
 type sseBroker struct {
 	mu      sync.Mutex
@@ -111,12 +153,128 @@ func (s *Server) publishTaskQueue() {
 		log.Printf("构建任务队列推送失败: %v", err)
 		return
 	}
-	data, err := json.Marshal(queue)
+	meta, err := taskQueueMetaSignature(queue)
+	if err != nil {
+		log.Printf("序列化任务队列元数据失败: %v", err)
+		return
+	}
+	if !bytes.Equal(s.queueMetaSnapshot, meta) {
+		s.queueMetaSnapshot = meta
+		s.queueMetaVersion++
+	}
+	event := buildTaskQueueEvent(queue, s.queueMetaVersion)
+	data, err := json.Marshal(event)
 	if err != nil {
 		log.Printf("序列化任务队列推送失败: %v", err)
 		return
 	}
+	if bytes.Equal(s.queueSnapshot, data) {
+		return
+	}
+	s.queueSnapshot = data
 	s.queueBroker.publish(data, false)
+}
+
+func taskQueueMetaSignature(queue taskQueueDTO) ([]byte, error) {
+	metas := make(map[int64]queueTaskMetaDTO)
+	collect := func(tasks []queueTaskDTO) {
+		for _, task := range tasks {
+			metas[task.QueueTaskID] = queueTaskMetaDTO{
+				QueueTaskID: task.QueueTaskID,
+				ID:          task.ID,
+				Queue:       task.Queue,
+				TaskCode:    task.TaskCode,
+				FileName:    task.FileName,
+				HostName:    task.HostName,
+				RoomName:    task.RoomName,
+				TargetURL:   task.TargetURL,
+				CreatedAt:   task.CreatedAt,
+			}
+		}
+	}
+	for _, queue := range []queueDTO{queue.Recording, queue.Convert, queue.Send} {
+		collect(queue.Active)
+		collect(queue.Queued)
+		collect(queue.History)
+	}
+	for _, tasks := range queue.Associations {
+		collect(tasks)
+	}
+	result := make([]queueTaskMetaDTO, 0, len(metas))
+	for _, meta := range metas {
+		result = append(result, meta)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].QueueTaskID < result[j].QueueTaskID
+	})
+	history := map[string][]int64{
+		"recording": queueHistoryIDs(queue.Recording),
+		"convert":   queueHistoryIDs(queue.Convert),
+		"send":      queueHistoryIDs(queue.Send),
+	}
+	return json.Marshal(taskQueueMetaStateDTO{Tasks: result, History: history})
+}
+
+func queueHistoryIDs(queue queueDTO) []int64 {
+	ids := make([]int64, 0, len(queue.History))
+	for _, task := range queue.History {
+		ids = append(ids, task.QueueTaskID)
+	}
+	return ids
+}
+
+func buildTaskQueueEvent(queue taskQueueDTO, metaVersion int64) taskQueueEventDTO {
+	toDynamic := func(task queueTaskDTO) queueTaskDynamicDTO {
+		return queueTaskDynamicDTO{
+			QueueTaskID:  task.QueueTaskID,
+			State:        task.State,
+			Status:       task.Status,
+			Error:        task.Error,
+			FileSize:     task.FileSize,
+			FinishedAt:   task.FinishedAt,
+			Retryable:    task.Retryable,
+			SendProgress: task.SendProgress,
+		}
+	}
+	toSection := func(section queueDTO) queueDynamicDTO {
+		convert := func(tasks []queueTaskDTO) []queueTaskDynamicDTO {
+			items := make([]queueTaskDynamicDTO, 0, len(tasks))
+			for _, task := range tasks {
+				items = append(items, toDynamic(task))
+			}
+			return items
+		}
+		return queueDynamicDTO{
+			Active: convert(section.Active),
+			Queued: convert(section.Queued),
+		}
+	}
+	activeCodes := make(map[string]bool)
+	for _, section := range []queueDTO{queue.Recording, queue.Convert, queue.Send} {
+		for _, task := range append(append([]queueTaskDTO{}, section.Active...), section.Queued...) {
+			if task.TaskCode != "" {
+				activeCodes[task.TaskCode] = true
+			}
+		}
+	}
+	associations := make(map[string][]queueTaskDynamicDTO)
+	for code, tasks := range queue.Associations {
+		if !activeCodes[code] {
+			continue
+		}
+		items := make([]queueTaskDynamicDTO, 0, len(tasks))
+		for _, task := range tasks {
+			items = append(items, toDynamic(task))
+		}
+		associations[code] = items
+	}
+	return taskQueueEventDTO{
+		MetaVersion:  metaVersion,
+		Recording:    toSection(queue.Recording),
+		Convert:      toSection(queue.Convert),
+		Send:         toSection(queue.Send),
+		Associations: associations,
+	}
 }
 
 func (s *Server) streamTargets(c *gin.Context) {

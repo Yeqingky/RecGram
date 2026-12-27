@@ -24,25 +24,29 @@ import (
 
 // Server 聚合录制管理、Telegram 服务与 HTTP API.
 type Server struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	st           *store.Store
-	dataDir      string
-	rec          *recorder.Manager
-	tg           *telegram.Service
-	router       *gin.Engine
-	convertWake  chan struct{}
-	sendWake     chan struct{}
-	targetWake   chan struct{}
-	queueWake    chan struct{}
-	targetBroker *sseBroker
-	queueBroker  *sseBroker
-	wg           sync.WaitGroup
-	queueSyncMu  sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	st                *store.Store
+	dataDir           string
+	rec               *recorder.Manager
+	tg                *telegram.Service
+	router            *gin.Engine
+	convertWake       chan struct{}
+	sendWake          chan struct{}
+	targetWake        chan struct{}
+	queueWake         chan struct{}
+	targetBroker      *sseBroker
+	queueBroker       *sseBroker
+	queueSnapshot     []byte
+	queueMetaSnapshot []byte
+	queueMetaVersion  int64
+	wg                sync.WaitGroup
+	queueSyncMu       sync.Mutex
 
 	taskMu         sync.Mutex
 	convertTasks   map[int64]activeTask
 	sendTasks      map[int64]activeTask
+	sendProgress   map[int64]queueSendProgressDTO
 	convertBlocked map[int64]time.Time
 }
 
@@ -67,6 +71,7 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		queueBroker:    newSSEBroker(),
 		convertTasks:   make(map[int64]activeTask),
 		sendTasks:      make(map[int64]activeTask),
+		sendProgress:   make(map[int64]queueSendProgressDTO),
 		convertBlocked: make(map[int64]time.Time),
 	}
 	rec, err := recorder.NewManager(recorder.Options{
@@ -539,6 +544,34 @@ func (s *Server) sendTaskCount() int {
 	return len(s.sendTasks)
 }
 
+func (s *Server) setSendProgress(taskRowID int64, progress queueSendProgressDTO) {
+	s.taskMu.Lock()
+	s.sendProgress[taskRowID] = progress
+	s.taskMu.Unlock()
+}
+
+func (s *Server) updateSendProgress(taskRowID int64, update func(*queueSendProgressDTO)) {
+	s.taskMu.Lock()
+	if progress, ok := s.sendProgress[taskRowID]; ok {
+		update(&progress)
+		s.sendProgress[taskRowID] = progress
+	}
+	s.taskMu.Unlock()
+}
+
+func (s *Server) getSendProgress(taskRowID int64) (queueSendProgressDTO, bool) {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	progress, ok := s.sendProgress[taskRowID]
+	return progress, ok
+}
+
+func (s *Server) clearSendProgress(taskRowID int64) {
+	s.taskMu.Lock()
+	delete(s.sendProgress, taskRowID)
+	s.taskMu.Unlock()
+}
+
 func (s *Server) convertBlockedUntil(id int64) (time.Time, bool) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
@@ -931,7 +964,8 @@ func (s *Server) runSendTask(rec store.Recording, taskRowID int64, settings stor
 		s.removeSendTask(rec.ID)
 		s.triggerSend()
 	}()
-	if err := s.sendRecording(s.ctx, rec, settings); err != nil {
+	defer s.clearSendProgress(taskRowID)
+	if err := s.sendRecording(s.ctx, rec, settings, taskRowID); err != nil {
 		if s.ctx.Err() != nil {
 			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
 			_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
@@ -981,11 +1015,19 @@ func removeFile(path string) error {
 	return nil
 }
 
-func (s *Server) sendRecording(ctx context.Context, rec store.Recording, settings store.Settings) error {
+func (s *Server) sendRecording(ctx context.Context, rec store.Recording, settings store.Settings, taskRowID int64) error {
 	outputs := rec.Outputs
 	if len(outputs) == 0 {
 		outputs = originalOutputs(rec.Files)
 	}
+	sentFiles := 0
+	for _, output := range outputs {
+		if output.Sent {
+			sentFiles++
+		}
+	}
+	totalFiles := len(outputs)
+	s.setSendProgress(taskRowID, queueSendProgressDTO{SentFiles: sentFiles, TotalFiles: totalFiles})
 	var ffmpegPath string
 	if path, err := ffmpeg.Resolve(ctx, settings.FFmpegPath); err == nil {
 		ffmpegPath = path
@@ -996,6 +1038,26 @@ func (s *Server) sendRecording(ctx context.Context, rec store.Recording, setting
 		}
 		if output.Path == "" {
 			return errors.New("发送文件路径为空")
+		}
+		size := output.Size
+		if size <= 0 {
+			if info, err := os.Stat(output.Path); err == nil {
+				size = info.Size()
+			}
+		}
+		s.setSendProgress(taskRowID, queueSendProgressDTO{
+			SentFiles:  sentFiles,
+			TotalFiles: totalFiles,
+			Total:      size,
+		})
+		onProgress := func(progress telegram.UploadProgress) {
+			s.updateSendProgress(taskRowID, func(current *queueSendProgressDTO) {
+				current.Uploaded = progress.Uploaded
+				if progress.Total > 0 {
+					current.Total = progress.Total
+				}
+				current.Speed = progress.Speed
+			})
 		}
 		caption := fmt.Sprintf("%s - %s\n%s", rec.HostName, rec.RoomName, filepath.Base(output.Path))
 		if strings.EqualFold(filepath.Ext(output.Path), ".mp4") {
@@ -1009,15 +1071,19 @@ func (s *Server) sendRecording(ctx context.Context, rec store.Recording, setting
 					}
 				}
 			}
-			if err := s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, meta); err != nil {
+			if err := s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, meta, onProgress); err != nil {
 				return err
 			}
-		} else if err := s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption); err != nil {
+		} else if err := s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, onProgress); err != nil {
 			return err
 		}
 		if err := s.st.MarkRecordingOutputSent(rec.ID, index); err != nil {
 			return fmt.Errorf("保存文件发送状态失败: %w", err)
 		}
+		sentFiles++
+		s.updateSendProgress(taskRowID, func(current *queueSendProgressDTO) {
+			current.SentFiles = sentFiles
+		})
 	}
 	return nil
 }

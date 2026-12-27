@@ -6,13 +6,16 @@ import {
   api,
   type QueueKey,
   type QueueSection,
+  type QueueSectionDynamic,
+  type QueueTaskDynamic,
   type QueueTaskItem,
   type TaskQueue,
+  type TaskQueueDynamic,
 } from '@/services/api';
 import { useEventStream } from '@/hooks/useEventStream';
 import { errorMessage, formatBytes, formatTime } from '@/utils/format';
 import { Loader2, RefreshCw, RotateCcw } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import TaskAssociationDialog from './TaskAssociationDialog';
 import { QueueTaskStatus } from './TaskStatus';
@@ -32,21 +35,142 @@ const queueTabs: { key: QueueKey; label: string }[] = [
   { key: 'send', label: '发送队列' },
 ];
 
+function buildTaskMetaMap(queue: TaskQueue | null) {
+  const metadata = new Map<number, QueueTaskItem>();
+  if (!queue) {
+    return metadata;
+  }
+  const collect = (items: QueueTaskItem[]) => {
+    for (const item of items) {
+      metadata.set(item.queue_task_id, item);
+    }
+  };
+  for (const key of ['recording', 'convert', 'send'] as QueueKey[]) {
+    collect(queue[key].active);
+    collect(queue[key].queued);
+    collect(queue[key].history);
+  }
+  for (const items of Object.values(queue.associations)) {
+    collect(items);
+  }
+  return metadata;
+}
+
+function mergeDynamicItem(
+  dynamic: QueueTaskDynamic,
+  queueKey: QueueKey,
+  metadata: Map<number, QueueTaskItem>,
+): QueueTaskItem {
+  const base = metadata.get(dynamic.queue_task_id);
+  if (!base) {
+    return {
+      key: `${queueKey}-${dynamic.queue_task_id}-${dynamic.state}`,
+      id: 0,
+      queue_task_id: dynamic.queue_task_id,
+      queue: queueKey,
+      state: dynamic.state,
+      task_code: '',
+      file_name: '',
+      host_name: '',
+      room_name: '',
+      target_url: '',
+      status: dynamic.status,
+      error: dynamic.error,
+      file_size: dynamic.file_size,
+      finished_at: dynamic.finished_at,
+      retryable: dynamic.retryable,
+      send_progress: dynamic.send_progress,
+    };
+  }
+  return {
+    ...base,
+    key: `${base.queue}-${base.queue_task_id}-${dynamic.state}`,
+    state: dynamic.state,
+    status: dynamic.status,
+    error: dynamic.error,
+    file_size: dynamic.file_size,
+    finished_at: dynamic.finished_at,
+    retryable: dynamic.retryable,
+    send_progress: dynamic.send_progress,
+  };
+}
+
+function mergeDynamicSection(
+  metaSection: QueueSection | undefined,
+  section: QueueSectionDynamic | undefined,
+  queueKey: QueueKey,
+  metadata: Map<number, QueueTaskItem>,
+): QueueSection {
+  const merge = (items: QueueTaskDynamic[] | undefined) =>
+    (items ?? []).map((item) => mergeDynamicItem(item, queueKey, metadata));
+  return {
+    active: merge(section?.active),
+    queued: merge(section?.queued),
+    history: metaSection?.history ?? [],
+  };
+}
+
+function mergeTaskQueue(
+  metaQueue: TaskQueue | null,
+  dynamic: TaskQueueDynamic,
+): TaskQueue {
+  const metadata = buildTaskMetaMap(metaQueue);
+  const associations: Record<string, QueueTaskItem[]> = {
+    ...(metaQueue?.associations ?? {}),
+  };
+  for (const [code, items] of Object.entries(dynamic.associations ?? {})) {
+    associations[code] = (items ?? []).map((item) =>
+      mergeDynamicItem(
+        item,
+        metadata.get(item.queue_task_id)?.queue ?? 'recording',
+        metadata,
+      ),
+    );
+  }
+  return {
+    recording: mergeDynamicSection(
+      metaQueue?.recording,
+      dynamic.recording,
+      'recording',
+      metadata,
+    ),
+    convert: mergeDynamicSection(
+      metaQueue?.convert,
+      dynamic.convert,
+      'convert',
+      metadata,
+    ),
+    send: mergeDynamicSection(metaQueue?.send, dynamic.send, 'send', metadata),
+    associations,
+  };
+}
+
 export default function TaskQueuePage() {
-  const [queue, setQueue] = useState<TaskQueue>(initialQueue);
+  const [metaQueue, setMetaQueue] = useState<TaskQueue | null>(null);
+  const [dynamicQueue, setDynamicQueue] = useState<TaskQueueDynamic | null>(
+    null,
+  );
   const [loading, setLoading] = useState(true);
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const [selectedTaskCode, setSelectedTaskCode] = useState<string | null>(null);
+  const metaQueueRef = useRef<TaskQueue | null>(null);
+  const metaVersionRef = useRef<number | null>(null);
+  const refreshInFlightRef = useRef(false);
+  const initializedRef = useRef(false);
 
   const refresh = useCallback(async (showLoading = false) => {
     if (showLoading) {
       setLoading(true);
     }
+    refreshInFlightRef.current = true;
     try {
-      setQueue(await api.getTaskQueue());
+      const data = await api.getTaskQueue();
+      metaQueueRef.current = data;
+      setMetaQueue(data);
     } catch {
-      // 任务队列轮询失败不反复提示.
+      // 任务队列刷新失败不反复提示.
     } finally {
+      refreshInFlightRef.current = false;
       if (showLoading) {
         setLoading(false);
       }
@@ -54,13 +178,42 @@ export default function TaskQueuePage() {
   }, []);
 
   useEffect(() => {
+    if (initializedRef.current) {
+      return;
+    }
+    initializedRef.current = true;
     refresh(true);
   }, [refresh]);
 
-  useEventStream<TaskQueue>('/api/events/task-queue', (data) => {
-    setQueue(data);
+  useEventStream<TaskQueueDynamic>('/api/events/task-queue', (dynamic) => {
+    if (
+      !dynamic ||
+      typeof dynamic !== 'object' ||
+      typeof dynamic.meta_version !== 'number' ||
+      !dynamic.recording ||
+      !dynamic.convert ||
+      !dynamic.send
+    ) {
+      return;
+    }
+    setDynamicQueue(dynamic);
     setLoading(false);
+    const previousVersion = metaVersionRef.current;
+    metaVersionRef.current = dynamic.meta_version;
+    if (previousVersion !== null && previousVersion !== dynamic.meta_version) {
+      void refresh();
+    } else if (!metaQueueRef.current && !refreshInFlightRef.current) {
+      void refresh();
+    }
   });
+
+  const queue = useMemo(
+    () =>
+      dynamicQueue
+        ? mergeTaskQueue(metaQueue, dynamicQueue)
+        : (metaQueue ?? initialQueue),
+    [metaQueue, dynamicQueue],
+  );
 
   const handleRetry = async (item: QueueTaskItem) => {
     setRetryingId(item.queue_task_id);

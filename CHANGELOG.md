@@ -50,7 +50,8 @@
 - Telegram 账号登录状态 (`authorized`、`account`、`user_id`、`premium`) 持久化到数据库, 账号列表与队列逻辑直接读取数据库; 登录成功, worker 初始化/鉴权与操作列刷新按钮同步更新状态; 发送失败时直接返回错误.
 - FFmpeg 转码改为写入 `.part-*.mp4` 临时文件, 完成后 fsync 并原子改名到最终路径, 失败或中断时删除临时文件; 服务启动时清理残留的 `.part-*.mp4` 与 `.concat-*.txt`.
 - SQLite 显式启用 `synchronous=FULL`.
-- 监听目标列表与任务队列改为 SSE 推送 (`GET /api/events/targets` 与 `GET /api/events/task-queue`), 监听目标每 5 秒推送一次快照, 前端移除定时轮询.
+- 监听目标列表与任务队列改为 SSE 推送 (`GET /api/events/targets` 与 `GET /api/events/task-queue`), 监听目标每 5 秒推送一次快照, 任务队列 SSE 只推送进行中与排队中任务的状态、错误、大小、结束时间等动态字段, 历史任务和文件名等静态字段由前端通过 `GET /api/task-queue` 获取并按 `queue_task_id` 合并, 前端移除定时轮询.
 - 监听目标录制中状态显示已录制时长 (`录制中(时长)`), 前端基于 `last_start_time` 每秒本地计算.
 - 任务队列的录制队列显示实时文件大小, 累加当前录制的全部分片大小.
+- 发送队列任务"发送中"状态支持悬停显示进度浮层, 展示已发送文件数量与当前上传文件进度、速度, 后端通过 gotd uploader 进度回调实时更新并通过任务队列 SSE 推送.
 - 修复停止服务时后台事件循环重复调用 `WaitGroup.Done()` 导致 `sync: negative WaitGroup counter` panic, 服务无法正常关闭并丢失中断前录制的问题.

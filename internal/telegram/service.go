@@ -18,6 +18,7 @@ import (
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/message/styling"
+	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
@@ -279,7 +280,66 @@ type VideoMeta struct {
 	Width, Height int
 }
 
-func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, path, caption string, video *VideoMeta) error {
+// UploadProgress 表示当前文件的上传进度.
+type UploadProgress struct {
+	Uploaded int64
+	Total    int64
+	Speed    int64
+}
+
+// UploadProgressFunc 接收上传进度更新.
+type UploadProgressFunc func(UploadProgress)
+
+type uploadProgressReporter struct {
+	total      int64
+	onProgress UploadProgressFunc
+	mu         sync.Mutex
+	reported   int64
+	lastTime   time.Time
+	lastBytes  int64
+	speed      float64
+}
+
+func newUploadProgressReporter(total int64, onProgress UploadProgressFunc) *uploadProgressReporter {
+	return &uploadProgressReporter{total: total, onProgress: onProgress}
+}
+
+func (r *uploadProgressReporter) Chunk(_ context.Context, state uploader.ProgressState) error {
+	if r == nil || r.onProgress == nil || state.Uploaded <= 0 {
+		return nil
+	}
+	now := time.Now()
+	total := state.Total
+	if total <= 0 {
+		total = r.total
+	}
+	r.mu.Lock()
+	if state.Uploaded <= r.reported {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.lastTime.IsZero() {
+		r.lastTime = now
+		r.lastBytes = state.Uploaded
+	} else if elapsed := now.Sub(r.lastTime); elapsed >= 200*time.Millisecond {
+		instant := float64(state.Uploaded-r.lastBytes) / elapsed.Seconds()
+		if r.speed == 0 {
+			r.speed = instant
+		} else {
+			r.speed = r.speed*0.7 + instant*0.3
+		}
+		r.lastTime = now
+		r.lastBytes = state.Uploaded
+	}
+	r.reported = state.Uploaded
+	uploaded := state.Uploaded
+	speed := int64(r.speed)
+	r.mu.Unlock()
+	r.onProgress(UploadProgress{Uploaded: uploaded, Total: total, Speed: speed})
+	return nil
+}
+
+func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, path, caption string, video *VideoMeta, onProgress UploadProgressFunc) error {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return errors.New("未配置 Telegram 发送目标")
@@ -306,7 +366,11 @@ func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, 
 	numericID, isNumeric := parseNumericTarget(target)
 
 	for attempt := 0; attempt < 4; attempt++ {
-		uploaded, err := client.Uploader().FromPath(ctx, path)
+		up := client.Uploader()
+		if onProgress != nil {
+			up = up.WithProgress(newUploadProgressReporter(info.Size(), onProgress))
+		}
+		uploaded, err := up.FromPath(ctx, path)
 		if err != nil {
 			waited, waitErr := handleFloodWait(ctx, err, attempt)
 			if waitErr != nil {
@@ -809,25 +873,25 @@ func (s *Service) runLogin(ctx context.Context, accountID int64, fn func(context
 }
 
 // SendFile 通过指定账号发送录制文件.
-func (s *Service) SendFile(ctx context.Context, accountID int64, targetChat, path, caption string) error {
+func (s *Service) SendFile(ctx context.Context, accountID int64, targetChat, path, caption string, onProgress UploadProgressFunc) error {
 	w := s.getWorker(accountID)
 	if w == nil {
 		return ErrNotConfigured
 	}
 	_, err := w.do(ctx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
-		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, nil)
+		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, nil, onProgress)
 	})
 	return err
 }
 
 // SendVideo 通过指定账号发送视频文件.
-func (s *Service) SendVideo(ctx context.Context, accountID int64, targetChat, path, caption string, meta VideoMeta) error {
+func (s *Service) SendVideo(ctx context.Context, accountID int64, targetChat, path, caption string, meta VideoMeta, onProgress UploadProgressFunc) error {
 	w := s.getWorker(accountID)
 	if w == nil {
 		return ErrNotConfigured
 	}
 	_, err := w.do(ctx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
-		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, &meta)
+		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, &meta, onProgress)
 	})
 	return err
 }

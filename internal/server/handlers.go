@@ -87,23 +87,32 @@ type settingsDTO struct {
 	FFmpegError                    string `json:"ffmpeg_error,omitempty"`
 }
 
+type queueSendProgressDTO struct {
+	SentFiles  int   `json:"sent_files"`
+	TotalFiles int   `json:"total_files"`
+	Uploaded   int64 `json:"uploaded"`
+	Total      int64 `json:"total"`
+	Speed      int64 `json:"speed"`
+}
+
 type queueTaskDTO struct {
-	Key         string `json:"key"`
-	ID          int64  `json:"id"`
-	QueueTaskID int64  `json:"queue_task_id"`
-	Queue       string `json:"queue"`
-	State       string `json:"state"`
-	TaskCode    string `json:"task_code"`
-	FileName    string `json:"file_name"`
-	HostName    string `json:"host_name"`
-	RoomName    string `json:"room_name"`
-	TargetURL   string `json:"target_url"`
-	Status      string `json:"status"`
-	Error       string `json:"error,omitempty"`
-	FileSize    int64  `json:"file_size,omitempty"`
-	CreatedAt   int64  `json:"created_at,omitempty"`
-	FinishedAt  int64  `json:"finished_at,omitempty"`
-	Retryable   bool   `json:"retryable,omitempty"`
+	Key          string                `json:"key"`
+	ID           int64                 `json:"id"`
+	QueueTaskID  int64                 `json:"queue_task_id"`
+	Queue        string                `json:"queue"`
+	State        string                `json:"state"`
+	TaskCode     string                `json:"task_code"`
+	FileName     string                `json:"file_name"`
+	HostName     string                `json:"host_name"`
+	RoomName     string                `json:"room_name"`
+	TargetURL    string                `json:"target_url"`
+	Status       string                `json:"status"`
+	Error        string                `json:"error,omitempty"`
+	FileSize     int64                 `json:"file_size,omitempty"`
+	CreatedAt    int64                 `json:"created_at,omitempty"`
+	FinishedAt   int64                 `json:"finished_at,omitempty"`
+	Retryable    bool                  `json:"retryable,omitempty"`
+	SendProgress *queueSendProgressDTO `json:"send_progress,omitempty"`
 }
 
 type queueDTO struct {
@@ -776,6 +785,11 @@ func (s *Server) queueTaskHistoryToDTO(task store.QueueHistory) queueTaskDTO {
 		FileSize:    task.FileSize,
 		CreatedAt:   task.CreatedAt,
 		FinishedAt:  task.FinishedAt,
+	}
+	if task.Queue == "send" && state == "active" {
+		if progress, ok := s.getSendProgress(task.ID); ok {
+			dto.SendProgress = &progress
+		}
 	}
 	if task.Queue == "send" && state == "history" &&
 		(task.Status == "failed" || task.Status == "skipped") && task.RecordingID > 0 {

@@ -93,6 +93,14 @@ export interface Settings {
 
 export type QueueKey = 'recording' | 'convert' | 'send';
 
+export interface QueueSendProgress {
+  sent_files: number;
+  total_files: number;
+  uploaded: number;
+  total: number;
+  speed: number;
+}
+
 export interface QueueTaskItem {
   key: string;
   id: number;
@@ -110,6 +118,7 @@ export interface QueueTaskItem {
   created_at?: number;
   finished_at?: number;
   retryable?: boolean;
+  send_progress?: QueueSendProgress;
 }
 
 export interface QueueSection {
@@ -123,6 +132,30 @@ export interface TaskQueue {
   convert: QueueSection;
   send: QueueSection;
   associations: Record<string, QueueTaskItem[]>;
+}
+
+export interface QueueTaskDynamic {
+  queue_task_id: number;
+  state: 'active' | 'queued' | 'history';
+  status: string;
+  error?: string;
+  file_size?: number;
+  finished_at?: number;
+  retryable?: boolean;
+  send_progress?: QueueSendProgress;
+}
+
+export interface QueueSectionDynamic {
+  active: QueueTaskDynamic[];
+  queued: QueueTaskDynamic[];
+}
+
+export interface TaskQueueDynamic {
+  meta_version: number;
+  recording: QueueSectionDynamic;
+  convert: QueueSectionDynamic;
+  send: QueueSectionDynamic;
+  associations: Record<string, QueueTaskDynamic[]>;
 }
 
 const PASSWORD_KEY = 'pass' + 'word';
