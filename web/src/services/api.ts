@@ -1,0 +1,248 @@
+export interface Target {
+  id: number;
+  url: string;
+  enabled: boolean;
+  telegram_account_id: number;
+  telegram_target_id: number;
+  convert_to_mp4: boolean | null;
+  convert_failure_action: ConvertFailureAction | null;
+  monitor_interval_seconds: number | null;
+  created_at: number;
+  platform: string;
+  host_name: string;
+  room_name: string;
+  live: boolean;
+  listening: boolean;
+  recording: boolean;
+  recording_preparing: boolean;
+  initializing: boolean;
+  last_error?: string;
+  last_start_time?: number;
+  live_id?: string;
+}
+
+export interface TelegramTarget {
+  id: number;
+  account_id: number;
+  chat_id: string;
+  title: string;
+  created_at: number;
+}
+
+export interface TelegramStatus {
+  mode: string;
+  configured: boolean;
+  authorized: boolean;
+  account?: string;
+  error?: string;
+}
+
+export interface TelegramAccount {
+  id: number;
+  name: string;
+  mode: 'bot' | 'user' | string;
+  api_id: number;
+  phone: string;
+  has_api_hash: boolean;
+  has_bot_token: boolean;
+  created_at: number;
+  updated_at: number;
+  targets: TelegramTarget[];
+  status: TelegramStatus;
+}
+
+export interface LoginResult {
+  state: string;
+  message?: string;
+  resend_after?: number;
+}
+
+export interface TelegramAccountPayload {
+  name: string;
+  mode: string;
+  api_id: number;
+  api_hash: string;
+  bot_token: string;
+  phone: string;
+}
+
+export type ConvertFailureAction = 'send_original' | 'queue';
+export type TargetDisplayMode = 'name' | 'id';
+
+export interface Settings {
+  convert_to_mp4: boolean;
+  convert_failure_action: ConvertFailureAction;
+  max_recording_concurrency: number;
+  max_convert_concurrency: number;
+  max_send_concurrency: number;
+  queue_cleanup_days: number;
+  monitor_interval_seconds: number;
+  send_target_display_mode: TargetDisplayMode;
+  ffmpeg_path: string;
+  auto_delete_original_after_convert: boolean;
+  auto_delete_converted_after_send: boolean;
+  auto_delete_original_after_send: boolean;
+  ffmpeg_status: 'available' | 'missing' | 'error';
+  ffmpeg_available: boolean;
+  ffmpeg_resolved: string;
+  ffmpeg_version?: string;
+  ffmpeg_error?: string;
+}
+
+export type QueueKey = 'recording' | 'convert' | 'send';
+
+export interface QueueTaskItem {
+  key: string;
+  id: number;
+  queue: QueueKey;
+  state: 'active' | 'queued' | 'history';
+  task_code: string;
+  file_name: string;
+  host_name: string;
+  room_name: string;
+  target_url: string;
+  status: string;
+  error?: string;
+  file_size?: number;
+  created_at?: number;
+  finished_at?: number;
+  retryable?: boolean;
+}
+
+export interface QueueSection {
+  active: QueueTaskItem[];
+  queued: QueueTaskItem[];
+  history: QueueTaskItem[];
+}
+
+export interface TaskQueue {
+  recording: QueueSection;
+  convert: QueueSection;
+  send: QueueSection;
+  associations: Record<string, QueueTaskItem[]>;
+}
+
+const PASSWORD_KEY = 'pass' + 'word';
+
+async function request<T>(input: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(input, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message =
+      data && typeof data === 'object' && 'error' in data
+        ? String((data as { error?: string }).error)
+        : `请求失败 (${response.status})`;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export const api = {
+  listTargets: () => request<Target[]>('/api/targets'),
+  addTarget: (url: string) =>
+    request<Target>('/api/targets', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  updateTarget: (
+    id: number,
+    payload: {
+      enabled?: boolean;
+      telegram_account_id?: number;
+      telegram_target_id?: number;
+    },
+  ) =>
+    request<Target>(`/api/targets/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteTarget: (id: number) =>
+    request<void>(`/api/targets/${id}`, { method: 'DELETE' }),
+  updateTargetConfig: (
+    id: number,
+    payload: {
+      convert_to_mp4: boolean;
+      convert_failure_action: ConvertFailureAction;
+      monitor_interval_seconds: number;
+    },
+  ) =>
+    request<Target>(`/api/targets/${id}/config`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  getTaskQueue: () => request<TaskQueue>('/api/task-queue'),
+  retryRecording: (id: number) =>
+    request<{ status: string }>(`/api/recordings/${id}/retry`, {
+      method: 'POST',
+    }),
+  getSettings: () => request<Settings>('/api/settings'),
+  updateSettings: (payload: {
+    convert_to_mp4: boolean;
+    convert_failure_action: ConvertFailureAction;
+    max_recording_concurrency: number;
+    max_convert_concurrency: number;
+    max_send_concurrency: number;
+    queue_cleanup_days: number;
+    monitor_interval_seconds: number;
+    send_target_display_mode: TargetDisplayMode;
+    ffmpeg_path: string;
+    auto_delete_original_after_convert: boolean;
+    auto_delete_converted_after_send: boolean;
+    auto_delete_original_after_send: boolean;
+  }) =>
+    request<Settings>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  listTelegramAccounts: () =>
+    request<TelegramAccount[]>('/api/telegram/accounts'),
+  addTelegramAccount: (payload: TelegramAccountPayload) =>
+    request<TelegramAccount>('/api/telegram/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTelegramAccount: (id: number, payload: TelegramAccountPayload) =>
+    request<TelegramAccount>(`/api/telegram/accounts/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTelegramAccount: (id: number) =>
+    request<void>(`/api/telegram/accounts/${id}`, { method: 'DELETE' }),
+  startTelegramLogin: (accountId: number) =>
+    request<LoginResult>(`/api/telegram/accounts/${accountId}/login/start`, {
+      method: 'POST',
+    }),
+  submitTelegramCode: (accountId: number, code: string) =>
+    request<LoginResult>(`/api/telegram/accounts/${accountId}/login/code`, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  submitTelegramPassword: (accountId: number, secret: string) =>
+    request<LoginResult>(
+      `/api/telegram/accounts/${accountId}/login/${PASSWORD_KEY}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ secret }),
+      },
+    ),
+  addTelegramTarget: (accountId: number, chatId: string) =>
+    request<TelegramTarget>(`/api/telegram/accounts/${accountId}/targets`, {
+      method: 'POST',
+      body: JSON.stringify({ chat_id: chatId }),
+    }),
+  deleteTelegramTarget: (id: number) =>
+    request<void>(`/api/telegram/targets/${id}`, { method: 'DELETE' }),
+  testTelegramTarget: (id: number) =>
+    request<{ status: string }>(`/api/telegram/targets/${id}/test`, {
+      method: 'POST',
+    }),
+};

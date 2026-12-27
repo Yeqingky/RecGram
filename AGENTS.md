@@ -1,0 +1,60 @@
+# RecGram AGENTS.md
+
+## 项目结构
+
+- 根目录存放 Go 后端, 使用 Go 1.27.5, Gin, SQLite (`modernc.org/sqlite`) 和 `gotd/td`.
+- `main.go` 是后端入口, 监听 `PORT` 环境变量, 默认 `8080`; 数据目录由 `DATA_DIR` 控制, 默认 `./data`.
+- `internal/bililive/`: 从 bililive-go 裁剪复制的全部直播平台实现、平台框架、配置与工具函数, 遵循 GPL-3.0.
+- `internal/bililive/adapter.go`: 将上游平台实现适配为 `recorder.Live` 接口.
+- `internal/recorder/platform.go`: 最小平台接口 (`PlatformName`, `GetInfo`, `GetStreamInfos`) 与流信息类型.
+- `internal/recorder/`: 监听目标管理与开播自动录制.
+- `internal/stream/`: FLV 解析录制与 HLS (TS/fMP4) 录制.
+- `internal/ffmpeg/`: FFmpeg 自动检测与 MP4 无损封装.
+- `internal/telegram/`: 基于 `gotd/td` 的多账号登录与文件/文本发送.
+- `internal/server/`: HTTP API, 录制事件落库与录制/转码/发送队列.
+- `internal/store/`: SQLite 表结构与数据访问.
+- `web/`: 前端, 使用 pnpm, React, Vite, React Router, Tailwind CSS, shadcn/ui, Lucide 图标, 要求 Node >= 22.
+- `web/vite.config.ts`: Vite 配置, 开发服务器监听 `8000` 端口并将 `/api` 代理到 `http://127.0.0.1:8080`.
+- `web/pnpm-workspace.yaml`: pnpm 12 的 `allowBuilds` 配置.
+
+## 常用命令
+
+- 后端开发: `go run .`
+- 后端构建: `go build .`
+- 后端测试: `go test ./...`
+- 前端安装: `cd web && pnpm install`
+- 前端开发: `cd web && pnpm dev`
+- 前端构建: `cd web && pnpm build`
+- 前端类型检查: `cd web && pnpm exec tsc --noEmit`
+- 前端格式化: `cd web && pnpm format`
+
+## 接口
+
+- `GET /api/health`: 返回 `{"status":"ok"}`.
+- `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的`convert_to_mp4`、`convert_failure_action` 与 `monitor_interval_seconds`.
+- `POST /api/recordings/:id/retry`: 失败或未发送的发送历史任务重试上传.
+- `GET /api/task-queue`: 返回 `recording` / `convert` / `send` 三个队列, 每个包含 `active` (进行中)、`queued` (排队中) 与 `history` (已完成历史) 列表; 任务带有独立于内部自增 ID 的 6 位随机 `task_code` (小写字母与数字); 同时返回按 `task_code` 分组的 `associations` 关联任务列表供二级弹窗直接展示.
+- `GET /api/task-queue/:code`: 按 6 位随机 `task_code` 返回该录制任务及关联的转码/发送任务状态.
+- `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持 `convert_to_mp4`, `convert_failure_action` (`send_original`/`queue`), `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), `monitor_interval_seconds` (1-3600, 默认 30), `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path` 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态.
+- `GET /api/telegram/accounts`, `POST /api/telegram/accounts`, `PUT /api/telegram/accounts/:id`, `DELETE /api/telegram/accounts/:id`: Telegram 账号管理; 前端账号列表右侧操作区打开发送目标二级弹窗.
+- `POST /api/telegram/accounts/:id/login/start`, `POST /api/telegram/accounts/:id/login/code`, `POST /api/telegram/accounts/:id/login/password`: 用户账号登录流程.
+- `POST /api/telegram/accounts/:id/targets`, `DELETE /api/telegram/targets/:id`, `POST /api/telegram/targets/:id/test`: 账号下的发送目标管理与测试.
+
+## 约定
+
+- 支持 bililive-go 的全部直播平台; 抖音平台依赖本机 `bililive-tools` 服务 (`127.0.0.1:18110`).
+- 开启 `convert_to_mp4` 后上传前使用 FFmpeg 将录制文件无损封装为 MP4 (`-c copy -movflags +faststart`); 自动检测本机 `ffmpeg`, 未检测到时需安装或在设置页填写 `ffmpeg_path`; 设置页基础配置中的队列管理控制最大录制/转码/发送并发 (0 不限制) 与定期清理已完成队列天数, 转码失败时按 `convert_failure_action` 发送原文件或留在转码队列等待重试.
+- 设置页基础配置中的自动清理以开关控制: 转码完成后自动删除原始文件, 发送完成后自动删除转码文件, 发送完成后自动删除原始文件; 开启第一项后第三项自动关闭并禁用, 后端同时拦截两项同时开启; 仅在对应阶段成功完成后按开关删除文件.
+- 设置页顶部"偏好"中的"显示偏好"支持设置发送目标的显示方式 (`name` 显示频道/群组名称, `id` 显示会话 ID), 应用于监听目标"发送到"选择器与 Telegram 账号发送目标列表.
+- 任务队列页面使用 shadcn Radix Tabs 分为录制队列、转码队列与发送队列, 每个队列按进行中、排队中、已完成历史排列; 内部录制/转码/发送任务使用自增整型 ID 并通过整型 `task_id` 关联录制根任务, 录制根任务额外生成唯一的 6 位随机编号 (小写字母与数字, 冲突自动重试) 存入 `queue_history.task_code` 供前端展示和查询, 点击任务卡片 (整行) 在二级弹窗查看该任务关联的其他队列任务状态; 录制中任务预生成并显示文件名; 队列状态使用与监听目标一致的圆点心跳样式 (绿/灰黑/红); 发送历史支持失败或未发送任务重试.
+- 队列清理只删除已结束且超过 `queue_cleanup_days` 天的任务记录, 不重置 `sqlite_sequence`; 清理录制任务时保留仍存在关联转码/发送任务的根任务.
+- 监听间隔默认 30 秒; 设置页的"监听默认配置" (转为 MP4、转码失败处理、监听间隔) 是监听目标的默认配置; 每个目标仅把与默认值不同的覆盖项存入数据库, 相同值不落库, 未覆盖的选项跟随当前默认值; 可在监听目标操作列的编辑弹窗中单独修改.
+- 复制代码保持来源说明, 上游更新时手动比对并替换所需改动, 不整体引入上游模块.
+- 数据库使用 SQLite, 运行数据默认在 `./data/`, 不提交.
+- 后端路由统一使用 `/api` 前缀; 前端请求统一使用 `/api` 路径.
+- 每个监听目标可关联一个 Telegram 账号及其一个发送目标; 录制结束后按该关联入队发送.
+- Telegram 发送目标支持 @username、t.me 链接和 -100... 数字会话 ID; 机器人数字频道 ID 通过 `channels.getChannels` 解析 access_hash; 发送目标会解析并展示频道/群组名称.
+- Telegram 发送 MP4 文件时以视频消息推送 (附带时长和分辨率元数据, 支持流式播放); 其他格式以普通文件发送.
+- 前端图标统一使用 `lucide-react`, 按需导入.
+- 前端状态标签只用于异常或需关注状态, 普通状态使用文本; 表格加载使用骨架屏; 表格统一使用分页, 默认每页 20 条, 可选 10/20/50/100, 最大 100 条 (任务关联弹窗不显示分页); 横向滚动容器统一使用共享 `ScrollContainer` 组件, 支持平滑的 Shift + 滚轮横向滚动; 弹窗内操作使用内联确认, 不嵌套弹窗; 弹窗内容保持固定定位与合成层稳定, 避免入场动画结束后出现像素位移.
+- 前端使用 pnpm 管理依赖, 不提交 `node_modules` 和构建产物.

@@ -1,0 +1,20 @@
+# Go
+/bin/
+/RecGram
+*.exe
+*.test
+*.out
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+/web/.env.local
+
+# Data
+/data/
+
+# Editor and OS
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,80 @@
+# RecGram
+
+基于 Go 的自动直播录制并发送至 Telegram 频道/群组的工具.
+
+## 功能
+
+- 支持 bililive-go 的全部直播平台, 自动检测开播并录制 FLV 或 HLS (TS/fMP4) 流.
+- 通过 Web 页面添加、删除、启停监听目标.
+- 使用 SQLite 保存监听目标、录制记录、队列任务、Telegram 账号与发送目标.
+- Telegram 支持管理多个机器人和用户账号, 每个账号可添加多个发送目标并单独测试; 发送目标会解析并显示频道/群组名称.
+- 每个监听目标可选择发送账号及其发送目标, 录制完成后自动发送到对应会话.
+- 发送 MP4 时以 Telegram 视频消息推送, 其他格式按文件发送.
+- 设置页顶部新增偏好 (显示偏好: 发送目标显示名字或 ID).
+- 设置页支持配置"监听默认配置" (录制转 MP4、转码失败处理、监听间隔) 与"基础配置"中的"队列管理" (最大录制/转码/发送并发, 0 表示不限制; 定期清理已完成队列, 默认 7 天) 和"自动清理" (转码完成后删除原始文件、发送完成后删除转码文件、发送完成后删除原始文件); 每个监听目标只保存与默认值不同的覆盖项, 可在编辑弹窗中单独设置.
+- 任务队列页面使用标签页分为录制队列、转码队列与发送队列, 每个队列按进行中、排队中、已完成历史展示; 录制中任务预生成文件名, 状态使用圆点心跳样式; 点击任务卡片可查看该任务关联的转码/发送任务状态, 发送历史支持失败或未发送任务重试.
+- 监听目标、任务队列与 Telegram 列表支持分页, 默认每页 20 条, 可选 10/20/50/100.
+
+## 技术栈
+
+- 后端: Go 1.27.5, Gin, SQLite (`modernc.org/sqlite`), `gotd/td`
+- 前端: pnpm (Node >= 22), React, Vite, React Router, Tailwind CSS, shadcn/ui, Lucide
+
+## 目录结构
+
+- `main.go`: 后端入口.
+- `internal/bililive/`: 从 bililive-go 裁剪的全部平台实现、平台框架与适配器.
+- `internal/recorder/`: 最小平台接口、监听目标与录制管理.
+- `internal/stream/`: FLV 与 HLS 流录制.
+- `internal/ffmpeg/`: FFmpeg 检测与 MP4 转换.
+- `internal/telegram/`: 多账号 Telegram 登录与消息/文件发送.
+- `internal/server/`: HTTP API 与录制/转码/发送队列.
+- `internal/store/`: SQLite 存储.
+- `web/`: 前端项目.
+
+## 快速开始
+
+### 后端
+
+```sh
+go run .
+```
+
+服务默认监听 `8080` 端口, 可通过 `PORT` 环境变量覆盖. 数据目录默认为 `./data`, 可通过 `DATA_DIR` 环境变量覆盖.
+
+健康检查:
+
+```sh
+curl http://127.0.0.1:8080/api/health
+```
+
+### 前端
+
+```sh
+cd web
+pnpm install
+pnpm dev
+```
+
+开发服务器默认监听 `8000` 端口, `/api` 请求会代理到 `http://127.0.0.1:8080`.
+
+前端构建:
+
+```sh
+cd web
+pnpm build
+```
+
+## 平台说明
+
+- 抖音平台依赖本机运行的 `bililive-tools` 服务 (`127.0.0.1:18110`).
+- 自定义 M3U8 直链会按 HLS 流录制.
+
+## 数据
+
+- `data/recgram.db`: SQLite 数据库.
+- `data/recordings/`: 录制文件.
+
+## 致谢
+
+`internal/bililive/` 中的直播平台实现及相关框架代码裁剪自 [bililive-go](https://github.com/bililive-go/bililive-go) (GPL-3.0), 仅保留 RecGram 需要的部分.

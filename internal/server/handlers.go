@@ -1,0 +1,1188 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Yeqingky/RecGram/internal/ffmpeg"
+	"github.com/Yeqingky/RecGram/internal/recorder"
+	"github.com/Yeqingky/RecGram/internal/store"
+	"github.com/Yeqingky/RecGram/internal/telegram"
+)
+
+const passwordKey = "password"
+
+type targetDTO struct {
+	ID                     int64   `json:"id"`
+	URL                    string  `json:"url"`
+	Enabled                bool    `json:"enabled"`
+	TelegramAccountID      int64   `json:"telegram_account_id"`
+	TelegramTargetID       int64   `json:"telegram_target_id"`
+	ConvertToMP4           *bool   `json:"convert_to_mp4"`
+	ConvertFailureAction   *string `json:"convert_failure_action"`
+	MonitorIntervalSeconds *int    `json:"monitor_interval_seconds"`
+	CreatedAt              int64   `json:"created_at"`
+	Platform               string  `json:"platform"`
+	HostName               string  `json:"host_name"`
+	RoomName               string  `json:"room_name"`
+	Live                   bool    `json:"live"`
+	Listening              bool    `json:"listening"`
+	Recording              bool    `json:"recording"`
+	RecordingPreparing     bool    `json:"recording_preparing"`
+	Initializing           bool    `json:"initializing"`
+	LastError              string  `json:"last_error,omitempty"`
+	LastStartTime          int64   `json:"last_start_time,omitempty"`
+	LiveID                 string  `json:"live_id,omitempty"`
+}
+
+type telegramTargetDTO struct {
+	ID        int64  `json:"id"`
+	AccountID int64  `json:"account_id"`
+	ChatID    string `json:"chat_id"`
+	Title     string `json:"title"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type telegramAccountDTO struct {
+	ID          int64               `json:"id"`
+	Name        string              `json:"name"`
+	Mode        string              `json:"mode"`
+	APIID       int                 `json:"api_id"`
+	Phone       string              `json:"phone"`
+	HasAPIHash  bool                `json:"has_api_hash"`
+	HasBotToken bool                `json:"has_bot_token"`
+	CreatedAt   int64               `json:"created_at"`
+	UpdatedAt   int64               `json:"updated_at"`
+	Targets     []telegramTargetDTO `json:"targets"`
+	Status      telegram.Status     `json:"status"`
+}
+
+type settingsDTO struct {
+	ConvertToMP4                   bool   `json:"convert_to_mp4"`
+	ConvertFailureAction           string `json:"convert_failure_action"`
+	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
+	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
+	MaxSendConcurrency             int    `json:"max_send_concurrency"`
+	QueueCleanupDays               int    `json:"queue_cleanup_days"`
+	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
+	SendTargetDisplayMode          string `json:"send_target_display_mode"`
+	FFmpegPath                     string `json:"ffmpeg_path"`
+	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
+	FFmpegStatus                   string `json:"ffmpeg_status"`
+	FFmpegAvailable                bool   `json:"ffmpeg_available"`
+	FFmpegResolved                 string `json:"ffmpeg_resolved"`
+	FFmpegVersion                  string `json:"ffmpeg_version,omitempty"`
+	FFmpegError                    string `json:"ffmpeg_error,omitempty"`
+}
+
+type queueTaskDTO struct {
+	Key        string `json:"key"`
+	ID         int64  `json:"id"`
+	Queue      string `json:"queue"`
+	State      string `json:"state"`
+	TaskCode   string `json:"task_code"`
+	FileName   string `json:"file_name"`
+	HostName   string `json:"host_name"`
+	RoomName   string `json:"room_name"`
+	TargetURL  string `json:"target_url"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
+	CreatedAt  int64  `json:"created_at,omitempty"`
+	FinishedAt int64  `json:"finished_at,omitempty"`
+	Retryable  bool   `json:"retryable,omitempty"`
+}
+
+type queueDTO struct {
+	Active  []queueTaskDTO `json:"active"`
+	Queued  []queueTaskDTO `json:"queued"`
+	History []queueTaskDTO `json:"history"`
+}
+
+type taskQueueDTO struct {
+	Recording    queueDTO                  `json:"recording"`
+	Convert      queueDTO                  `json:"convert"`
+	Send         queueDTO                  `json:"send"`
+	Associations map[string][]queueTaskDTO `json:"associations"`
+}
+
+type taskAssociationDTO struct {
+	TaskCode string         `json:"task_code"`
+	Tasks    []queueTaskDTO `json:"tasks"`
+}
+
+func (s *Server) setupRouter() {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Logger(), gin.Recovery())
+	r.GET("/api/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	api := r.Group("/api")
+	api.GET("/targets", s.listTargets)
+	api.POST("/targets", s.addTarget)
+	api.PATCH("/targets/:id", s.updateTarget)
+	api.PUT("/targets/:id/config", s.updateTargetConfig)
+	api.DELETE("/targets/:id", s.deleteTarget)
+	api.POST("/recordings/:id/retry", s.retryRecording)
+	api.GET("/task-queue", s.getTaskQueue)
+	api.GET("/task-queue/:code", s.getTaskAssociation)
+	api.GET("/settings", s.getSettings)
+	api.PUT("/settings", s.updateSettings)
+	api.GET("/telegram/accounts", s.listTelegramAccounts)
+	api.POST("/telegram/accounts", s.addTelegramAccount)
+	api.PUT("/telegram/accounts/:id", s.updateTelegramAccount)
+	api.DELETE("/telegram/accounts/:id", s.deleteTelegramAccount)
+	api.POST("/telegram/accounts/:id/login/start", s.startTelegramLogin)
+	api.POST("/telegram/accounts/:id/login/code", s.submitTelegramCode)
+	api.POST("/telegram/accounts/:id/login/"+passwordKey, s.submitTelegramPassword)
+	api.POST("/telegram/accounts/:id/targets", s.addTelegramTarget)
+	api.DELETE("/telegram/targets/:id", s.deleteTelegramTarget)
+	api.POST("/telegram/targets/:id/test", s.testTelegramTarget)
+	s.router = r
+}
+
+func (s *Server) listTargets(c *gin.Context) {
+	targets, err := s.st.ListTargets()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	runtimeMap := map[string]recorder.RoomStatus{}
+	for _, status := range s.rec.Rooms() {
+		runtimeMap[status.URL] = status
+	}
+	result := make([]targetDTO, 0, len(targets))
+	for _, target := range targets {
+		status, ok := runtimeMap[target.URL]
+		result = append(result, targetToDTO(target, status, ok))
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) addTarget(c *gin.Context) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	urlStr, err := recorder.NormalizeURL(req.URL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	settings, err := s.st.GetSettings()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	target, err := s.st.AddTarget(urlStr, true)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(c, http.StatusConflict, recorder.ErrTargetExists)
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	status, err := s.rec.AddTarget(target.URL, true, time.Duration(settings.MonitorIntervalSeconds)*time.Second)
+	if err != nil {
+		_ = s.st.RemoveTarget(target.ID)
+		if errors.Is(err, recorder.ErrTargetExists) {
+			writeError(c, http.StatusConflict, err)
+			return
+		}
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	c.JSON(http.StatusCreated, targetToDTO(target, status, true))
+}
+
+func (s *Server) updateTarget(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("目标 ID 无效"))
+		return
+	}
+	var req struct {
+		Enabled           *bool  `json:"enabled"`
+		TelegramAccountID *int64 `json:"telegram_account_id"`
+		TelegramTargetID  *int64 `json:"telegram_target_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	target, err := s.st.GetTarget(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("监听目标不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if req.Enabled != nil {
+		if _, err := s.rec.SetEnabled(target.URL, *req.Enabled); err != nil {
+			if errors.Is(err, recorder.ErrTargetNotFound) {
+				writeError(c, http.StatusNotFound, errors.New("监听目标运行实例不存在"))
+				return
+			}
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
+		target, err = s.st.SetTargetEnabled(id, *req.Enabled)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if req.TelegramAccountID != nil || req.TelegramTargetID != nil {
+		var accountID, targetID int64
+		if req.TelegramAccountID != nil {
+			accountID = *req.TelegramAccountID
+		}
+		if req.TelegramTargetID != nil {
+			targetID = *req.TelegramTargetID
+		}
+		if accountID < 0 || targetID < 0 {
+			writeError(c, http.StatusBadRequest, errors.New("Telegram 发送目标参数无效"))
+			return
+		}
+		if accountID == 0 || targetID == 0 {
+			accountID, targetID = 0, 0
+		} else {
+			if _, err := s.st.GetTelegramAccount(accountID); err != nil {
+				writeError(c, http.StatusBadRequest, errors.New("Telegram 账号不存在"))
+				return
+			}
+			tgTarget, err := s.st.GetTelegramTarget(targetID)
+			if err != nil || tgTarget.AccountID != accountID {
+				writeError(c, http.StatusBadRequest, errors.New("Telegram 发送目标不属于所选账号"))
+				return
+			}
+		}
+		target, err = s.st.SetTargetTelegram(id, accountID, targetID)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	status, ok := s.rec.Room(target.URL)
+	c.JSON(http.StatusOK, targetToDTO(target, status, ok))
+}
+
+func (s *Server) updateTargetConfig(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("目标 ID 无效"))
+		return
+	}
+	var req struct {
+		ConvertToMP4           bool   `json:"convert_to_mp4"`
+		ConvertFailureAction   string `json:"convert_failure_action"`
+		MonitorIntervalSeconds int    `json:"monitor_interval_seconds"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	action := strings.TrimSpace(req.ConvertFailureAction)
+	if action != store.ConvertFailureSendOriginal && action != store.ConvertFailureQueue {
+		writeError(c, http.StatusBadRequest, errors.New("转码失败处理设置无效"))
+		return
+	}
+	if req.MonitorIntervalSeconds < 1 || req.MonitorIntervalSeconds > 3600 {
+		writeError(c, http.StatusBadRequest, errors.New("监听间隔需在 1-3600 秒之间"))
+		return
+	}
+	settings, err := s.st.GetSettings()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	var config store.TargetConfig
+	if req.ConvertToMP4 != settings.ConvertToMP4 {
+		value := req.ConvertToMP4
+		config.ConvertToMP4 = &value
+	}
+	if action != settings.ConvertFailureAction {
+		value := action
+		config.ConvertFailureAction = &value
+	}
+	if req.MonitorIntervalSeconds != settings.MonitorIntervalSeconds {
+		value := req.MonitorIntervalSeconds
+		config.MonitorIntervalSeconds = &value
+	}
+	target, err := s.st.SetTargetConfig(id, config)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("监听目标不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	s.applyMonitorIntervals()
+	status, ok := s.rec.Room(target.URL)
+	c.JSON(http.StatusOK, targetToDTO(target, status, ok))
+}
+
+func (s *Server) deleteTarget(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("目标 ID 无效"))
+		return
+	}
+	target, err := s.st.GetTarget(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("监听目标不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.rec.RemoveTarget(target.URL); err != nil && !errors.Is(err, recorder.ErrTargetNotFound) {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.st.RemoveTarget(id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) retryRecording(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("记录 ID 无效"))
+		return
+	}
+	rec, err := s.st.GetRecording(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("录制记录不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	accountID, targetID, chatID, err := s.resolveUploadTarget(rec)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.st.RetryRecording(id, accountID, targetID, chatID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusBadRequest, errors.New("当前记录状态不支持重试"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	rec.Status = "pending"
+	if settings, err := s.st.GetSettings(); err == nil {
+		queue := "send"
+		if s.effectiveSettings(settings, rec).ConvertToMP4 {
+			queue = "convert"
+		}
+		if _, err := s.ensureStageTask(queue, &rec); err != nil {
+			log.Printf("创建重试队列任务失败: %v", err)
+		}
+	}
+	s.clearConvertBlocked(id)
+	s.triggerQueues()
+	c.JSON(http.StatusOK, gin.H{"status": "pending"})
+}
+
+func (s *Server) resolveUploadTarget(rec store.Recording) (int64, int64, string, error) {
+	target, err := s.st.GetTargetByURL(rec.TargetURL)
+	if err == nil && target.TelegramAccountID > 0 && target.TelegramTargetID > 0 {
+		tgTarget, err := s.st.GetTelegramTarget(target.TelegramTargetID)
+		if err == nil && tgTarget.AccountID == target.TelegramAccountID && tgTarget.ChatID != "" {
+			return target.TelegramAccountID, target.TelegramTargetID, tgTarget.ChatID, nil
+		}
+	}
+	if rec.TelegramAccountID > 0 && rec.TelegramChat != "" {
+		return rec.TelegramAccountID, rec.TelegramTargetID, rec.TelegramChat, nil
+	}
+	return 0, 0, "", errors.New("监听目标未配置 Telegram 发送目标")
+}
+
+func (s *Server) getSettings(c *gin.Context) {
+	settings, err := s.st.GetSettings()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, buildSettingsDTO(c.Request.Context(), settings))
+}
+
+func (s *Server) updateSettings(c *gin.Context) {
+	var req struct {
+		ConvertToMP4                   bool   `json:"convert_to_mp4"`
+		ConvertFailureAction           string `json:"convert_failure_action"`
+		MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
+		MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
+		MaxSendConcurrency             int    `json:"max_send_concurrency"`
+		QueueCleanupDays               int    `json:"queue_cleanup_days"`
+		MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
+		SendTargetDisplayMode          string `json:"send_target_display_mode"`
+		FFmpegPath                     string `json:"ffmpeg_path"`
+		AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
+		AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
+		AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	action := strings.TrimSpace(req.ConvertFailureAction)
+	if action == "" {
+		action = store.ConvertFailureSendOriginal
+	}
+	if action != store.ConvertFailureSendOriginal && action != store.ConvertFailureQueue {
+		writeError(c, http.StatusBadRequest, errors.New("转码失败处理设置无效"))
+		return
+	}
+	if req.MaxRecordingConcurrency < 0 || req.MaxRecordingConcurrency > 16 {
+		writeError(c, http.StatusBadRequest, errors.New("最大录制并发需在 0-16 之间"))
+		return
+	}
+	if req.MaxConvertConcurrency < 0 || req.MaxConvertConcurrency > 16 {
+		writeError(c, http.StatusBadRequest, errors.New("最大转码并发需在 0-16 之间"))
+		return
+	}
+	if req.MaxSendConcurrency < 0 || req.MaxSendConcurrency > 16 {
+		writeError(c, http.StatusBadRequest, errors.New("最大发送并发需在 0-16 之间"))
+		return
+	}
+	cleanupDays := req.QueueCleanupDays
+	if cleanupDays == 0 {
+		cleanupDays = 7
+	}
+	if cleanupDays < 1 || cleanupDays > 365 {
+		writeError(c, http.StatusBadRequest, errors.New("定期清理天数需在 1-365 之间"))
+		return
+	}
+	monitorInterval := req.MonitorIntervalSeconds
+	if monitorInterval == 0 {
+		monitorInterval = 30
+	}
+	if monitorInterval < 1 || monitorInterval > 3600 {
+		writeError(c, http.StatusBadRequest, errors.New("监听间隔需在 1-3600 秒之间"))
+		return
+	}
+	targetDisplayMode := strings.TrimSpace(req.SendTargetDisplayMode)
+	if targetDisplayMode != "id" {
+		targetDisplayMode = "name"
+	}
+	if req.AutoDeleteOriginalAfterConvert && req.AutoDeleteOriginalAfterSend {
+		writeError(c, http.StatusBadRequest, errors.New("已开启转码完成后自动删除原始文件, 不能同时开启发送完成后自动删除原始文件"))
+		return
+	}
+	ffmpegPath := strings.TrimSpace(req.FFmpegPath)
+	if ffmpegPath != "" {
+		if _, err := ffmpeg.Resolve(c.Request.Context(), ffmpegPath); err != nil {
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
+	}
+	settings := store.Settings{
+		ConvertToMP4:                   req.ConvertToMP4,
+		ConvertFailureAction:           action,
+		MaxRecordingConcurrency:        req.MaxRecordingConcurrency,
+		MaxConvertConcurrency:          req.MaxConvertConcurrency,
+		MaxSendConcurrency:             req.MaxSendConcurrency,
+		QueueCleanupDays:               cleanupDays,
+		MonitorIntervalSeconds:         monitorInterval,
+		SendTargetDisplayMode:          targetDisplayMode,
+		FFmpegPath:                     ffmpegPath,
+		AutoDeleteOriginalAfterConvert: req.AutoDeleteOriginalAfterConvert,
+		AutoDeleteConvertedAfterSend:   req.AutoDeleteConvertedAfterSend,
+		AutoDeleteOriginalAfterSend:    req.AutoDeleteOriginalAfterSend,
+	}
+	if err := s.st.SaveSettings(settings); err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	s.rec.SetMaxRecordings(settings.MaxRecordingConcurrency)
+	s.rec.SetDefaultInterval(time.Duration(monitorInterval) * time.Second)
+	s.applyMonitorIntervals()
+	s.triggerQueues()
+	s.runCleanup()
+	c.JSON(http.StatusOK, buildSettingsDTO(c.Request.Context(), settings))
+}
+
+func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO {
+	action := settings.ConvertFailureAction
+	if action != store.ConvertFailureQueue {
+		action = store.ConvertFailureSendOriginal
+	}
+	dto := settingsDTO{
+		ConvertToMP4:                   settings.ConvertToMP4,
+		ConvertFailureAction:           action,
+		MaxRecordingConcurrency:        settings.MaxRecordingConcurrency,
+		MaxConvertConcurrency:          settings.MaxConvertConcurrency,
+		MaxSendConcurrency:             settings.MaxSendConcurrency,
+		QueueCleanupDays:               settings.QueueCleanupDays,
+		MonitorIntervalSeconds:         settings.MonitorIntervalSeconds,
+		SendTargetDisplayMode:          settings.SendTargetDisplayMode,
+		FFmpegPath:                     settings.FFmpegPath,
+		AutoDeleteOriginalAfterConvert: settings.AutoDeleteOriginalAfterConvert,
+		AutoDeleteConvertedAfterSend:   settings.AutoDeleteConvertedAfterSend,
+		AutoDeleteOriginalAfterSend:    settings.AutoDeleteOriginalAfterSend,
+	}
+	if dto.AutoDeleteOriginalAfterConvert {
+		dto.AutoDeleteOriginalAfterSend = false
+	}
+	if dto.SendTargetDisplayMode != "id" {
+		dto.SendTargetDisplayMode = "name"
+	}
+	if dto.MaxRecordingConcurrency < 0 {
+		dto.MaxRecordingConcurrency = 0
+	}
+	if dto.MaxConvertConcurrency < 0 {
+		dto.MaxConvertConcurrency = 1
+	}
+	if dto.MaxSendConcurrency < 0 {
+		dto.MaxSendConcurrency = 0
+	}
+	if dto.QueueCleanupDays < 1 {
+		dto.QueueCleanupDays = 7
+	}
+	if dto.MonitorIntervalSeconds < 1 {
+		dto.MonitorIntervalSeconds = 30
+	}
+	path, err := ffmpeg.Resolve(ctx, settings.FFmpegPath)
+	if err != nil {
+		dto.FFmpegError = err.Error()
+		if errors.Is(err, ffmpeg.ErrNotFound) {
+			dto.FFmpegStatus = "missing"
+		} else {
+			dto.FFmpegStatus = "error"
+		}
+		return dto
+	}
+	dto.FFmpegStatus = "available"
+	dto.FFmpegAvailable = true
+	dto.FFmpegResolved = path
+	if version, err := ffmpeg.Version(ctx, path); err == nil {
+		dto.FFmpegVersion = version
+	}
+	return dto
+}
+
+func (s *Server) getTaskQueue(c *gin.Context) {
+	settings, err := s.st.GetSettings()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.syncRecordingQueueTasks(); err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.syncPendingStageTasks(settings); err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	recordingQueue, err := s.buildQueue("recording")
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	convertQueue, err := s.buildQueue("convert")
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	sendQueue, err := s.buildQueue("send")
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	codeSet := make(map[string]bool)
+	collectTaskCodes(recordingQueue, codeSet)
+	collectTaskCodes(convertQueue, codeSet)
+	collectTaskCodes(sendQueue, codeSet)
+	codes := make([]string, 0, len(codeSet))
+	for code := range codeSet {
+		codes = append(codes, code)
+	}
+	associations := make(map[string][]queueTaskDTO)
+	if len(codes) > 0 {
+		relatedTasks, err := s.st.ListQueueTasksByCodes(codes)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, err)
+			return
+		}
+		for _, task := range relatedTasks {
+			if task.TaskCode == "" {
+				continue
+			}
+			associations[task.TaskCode] = append(associations[task.TaskCode], s.queueTaskHistoryToDTO(task))
+		}
+	}
+	c.JSON(http.StatusOK, taskQueueDTO{
+		Recording:    recordingQueue,
+		Convert:      convertQueue,
+		Send:         sendQueue,
+		Associations: associations,
+	})
+}
+
+func collectTaskCodes(queue queueDTO, codes map[string]bool) {
+	for _, section := range [][]queueTaskDTO{queue.Active, queue.Queued, queue.History} {
+		for _, task := range section {
+			if task.TaskCode != "" {
+				codes[task.TaskCode] = true
+			}
+		}
+	}
+}
+
+func (s *Server) getTaskAssociation(c *gin.Context) {
+	code := strings.TrimSpace(c.Param("code"))
+	root, err := s.st.GetRecordingQueueTaskByCode(code)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("任务不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	tasks, err := s.st.ListTaskAssociations(root.ID)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	result := make([]queueTaskDTO, 0, len(tasks))
+	for _, task := range tasks {
+		result = append(result, s.queueTaskHistoryToDTO(task))
+	}
+	c.JSON(http.StatusOK, taskAssociationDTO{
+		TaskCode: root.TaskCode,
+		Tasks:    result,
+	})
+}
+
+func (s *Server) buildQueue(queue string) (queueDTO, error) {
+	unfinished, err := s.st.ListUnfinishedQueueTasks(queue)
+	if err != nil {
+		return queueDTO{}, err
+	}
+	active := make([]queueTaskDTO, 0)
+	queued := make([]queueTaskDTO, 0)
+	for _, task := range unfinished {
+		dto := s.queueTaskHistoryToDTO(task)
+		if dto.State == "active" {
+			active = append(active, dto)
+		} else {
+			queued = append(queued, dto)
+		}
+	}
+	finished, err := s.st.ListFinishedQueueTasks(queue, 200)
+	if err != nil {
+		return queueDTO{}, err
+	}
+	history := make([]queueTaskDTO, 0, len(finished))
+	for _, task := range finished {
+		history = append(history, s.queueTaskHistoryToDTO(task))
+	}
+	return queueDTO{Active: active, Queued: queued, History: history}, nil
+}
+
+func (s *Server) queueTaskHistoryToDTO(task store.QueueHistory) queueTaskDTO {
+	state := queueTaskState(task)
+	code := task.TaskCode
+	if code == "" && task.Queue != "recording" && task.TaskID > 0 {
+		if root, err := s.st.GetQueueTask(task.TaskID); err == nil {
+			code = root.TaskCode
+		}
+	}
+	dto := queueTaskDTO{
+		Key:        fmt.Sprintf("%s-%d-%s", task.Queue, task.ID, state),
+		ID:         task.RecordingID,
+		Queue:      task.Queue,
+		State:      state,
+		TaskCode:   code,
+		FileName:   task.FileName,
+		HostName:   task.HostName,
+		RoomName:   task.RoomName,
+		TargetURL:  task.TargetURL,
+		Status:     task.Status,
+		Error:      task.Message,
+		FileSize:   task.FileSize,
+		CreatedAt:  task.CreatedAt,
+		FinishedAt: task.FinishedAt,
+	}
+	if task.Queue == "send" && state == "history" &&
+		(task.Status == "failed" || task.Status == "skipped") && task.RecordingID > 0 {
+		if rec, err := s.st.GetRecording(task.RecordingID); err == nil &&
+			(rec.Status == "failed" || rec.Status == "skipped") {
+			dto.Retryable = true
+		}
+	}
+	return dto
+}
+
+func queueTaskState(task store.QueueHistory) string {
+	if task.FinishedAt > 0 {
+		return "history"
+	}
+	switch task.Queue {
+	case "recording":
+		if task.Status == "queued" {
+			return "queued"
+		}
+		return "active"
+	case "convert":
+		if task.Status == "converting" {
+			return "active"
+		}
+		return "queued"
+	case "send":
+		if task.Status == "uploading" {
+			return "active"
+		}
+		return "queued"
+	default:
+		return "queued"
+	}
+}
+
+func (s *Server) listTelegramAccounts(c *gin.Context) {
+	accounts, err := s.st.ListTelegramAccounts()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	targets, err := s.st.ListTelegramTargets()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	grouped := make(map[int64][]telegramTargetDTO)
+	for _, target := range targets {
+		if target.Title == "" {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+			title, err := s.tg.ResolveTargetTitle(ctx, target.AccountID, target.ChatID)
+			cancel()
+			if err == nil && title != "" {
+				if err := s.st.SetTelegramTargetTitle(target.ID, title); err == nil {
+					target.Title = title
+				}
+			}
+		}
+		grouped[target.AccountID] = append(grouped[target.AccountID], telegramTargetDTO{
+			ID:        target.ID,
+			AccountID: target.AccountID,
+			ChatID:    target.ChatID,
+			Title:     target.Title,
+			CreatedAt: target.CreatedAt,
+		})
+	}
+	result := make([]telegramAccountDTO, 0, len(accounts))
+	for _, account := range accounts {
+		result = append(result, s.accountToDTO(c, account, grouped[account.ID]))
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) accountToDTO(c *gin.Context, account store.TelegramAccount, targets []telegramTargetDTO) telegramAccountDTO {
+	if targets == nil {
+		targets = make([]telegramTargetDTO, 0)
+	}
+	return telegramAccountDTO{
+		ID:          account.ID,
+		Name:        account.Name,
+		Mode:        account.Mode,
+		APIID:       account.APIID,
+		Phone:       account.Phone,
+		HasAPIHash:  account.APIHash != "",
+		HasBotToken: account.BotToken != "",
+		CreatedAt:   account.CreatedAt,
+		UpdatedAt:   account.UpdatedAt,
+		Targets:     targets,
+		Status:      s.tg.Status(c.Request.Context(), account.ID),
+	}
+}
+
+func (s *Server) addTelegramAccount(c *gin.Context) {
+	var req struct {
+		Name     string `json:"name"`
+		Mode     string `json:"mode"`
+		APIID    int    `json:"api_id"`
+		APIHash  string `json:"api_hash"`
+		BotToken string `json:"bot_token"`
+		Phone    string `json:"phone"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "bot" && mode != "user" {
+		writeError(c, http.StatusBadRequest, errors.New("账号类型必须是 bot 或 user"))
+		return
+	}
+	if req.APIID <= 0 {
+		writeError(c, http.StatusBadRequest, errors.New("api_id 必须大于 0"))
+		return
+	}
+	apiHash := strings.TrimSpace(req.APIHash)
+	if apiHash == "" {
+		writeError(c, http.StatusBadRequest, errors.New("api_hash 不能为空"))
+		return
+	}
+	botToken := strings.TrimSpace(req.BotToken)
+	phone := strings.TrimSpace(req.Phone)
+	if mode == "bot" && botToken == "" {
+		writeError(c, http.StatusBadRequest, errors.New("bot_token 不能为空"))
+		return
+	}
+	if mode == "user" && phone == "" {
+		writeError(c, http.StatusBadRequest, errors.New("手机号不能为空"))
+		return
+	}
+	account, err := s.st.AddTelegramAccount(store.TelegramAccount{
+		Name:     strings.TrimSpace(req.Name),
+		Mode:     mode,
+		APIID:    req.APIID,
+		APIHash:  apiHash,
+		BotToken: botToken,
+		Phone:    phone,
+	})
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.tg.Configure(account); err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusCreated, s.accountToDTO(c, account, nil))
+}
+
+func (s *Server) updateTelegramAccount(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("账号 ID 无效"))
+		return
+	}
+	current, err := s.st.GetTelegramAccount(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 账号不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	var req struct {
+		Name     string `json:"name"`
+		Mode     string `json:"mode"`
+		APIID    int    `json:"api_id"`
+		APIHash  string `json:"api_hash"`
+		BotToken string `json:"bot_token"`
+		Phone    string `json:"phone"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "bot" && mode != "user" {
+		writeError(c, http.StatusBadRequest, errors.New("账号类型必须是 bot 或 user"))
+		return
+	}
+	if req.APIID <= 0 {
+		writeError(c, http.StatusBadRequest, errors.New("api_id 必须大于 0"))
+		return
+	}
+	apiHash := strings.TrimSpace(req.APIHash)
+	if apiHash == "" {
+		apiHash = current.APIHash
+	}
+	botToken := strings.TrimSpace(req.BotToken)
+	if botToken == "" {
+		botToken = current.BotToken
+	}
+	phone := strings.TrimSpace(req.Phone)
+	if apiHash == "" {
+		writeError(c, http.StatusBadRequest, errors.New("api_hash 不能为空"))
+		return
+	}
+	if mode == "bot" && botToken == "" {
+		writeError(c, http.StatusBadRequest, errors.New("bot_token 不能为空"))
+		return
+	}
+	if mode == "user" && phone == "" {
+		writeError(c, http.StatusBadRequest, errors.New("手机号不能为空"))
+		return
+	}
+	updated, err := s.st.UpdateTelegramAccount(store.TelegramAccount{
+		ID:       id,
+		Name:     strings.TrimSpace(req.Name),
+		Mode:     mode,
+		APIID:    req.APIID,
+		APIHash:  apiHash,
+		BotToken: botToken,
+		Phone:    phone,
+	})
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.tg.Configure(updated); err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	targets, _ := s.st.ListTelegramTargets()
+	grouped := make([]telegramTargetDTO, 0)
+	for _, target := range targets {
+		if target.AccountID == id {
+			grouped = append(grouped, telegramTargetDTO{
+				ID:        target.ID,
+				AccountID: target.AccountID,
+				ChatID:    target.ChatID,
+				Title:     target.Title,
+				CreatedAt: target.CreatedAt,
+			})
+		}
+	}
+	c.JSON(http.StatusOK, s.accountToDTO(c, updated, grouped))
+}
+
+func (s *Server) deleteTelegramAccount(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("账号 ID 无效"))
+		return
+	}
+	s.tg.RemoveAccount(id)
+	if err := s.st.DeleteTelegramAccount(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 账号不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) startTelegramLogin(c *gin.Context) {
+	accountID, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	result, err := s.tg.StartLogin(c.Request.Context(), accountID)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if result.State == "ready" {
+		s.triggerSend()
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) submitTelegramCode(c *gin.Context) {
+	accountID, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Code) == "" {
+		writeError(c, http.StatusBadRequest, errors.New("验证码不能为空"))
+		return
+	}
+	result, err := s.tg.SubmitCode(c.Request.Context(), accountID, req.Code)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if result.State == "ready" {
+		s.triggerSend()
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) submitTelegramPassword(c *gin.Context) {
+	accountID, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Secret string `json:"secret"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Secret == "" {
+		writeError(c, http.StatusBadRequest, errors.New("两步验证密码不能为空"))
+		return
+	}
+	result, err := s.tg.SubmitPassword(c.Request.Context(), accountID, req.Secret)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if result.State == "ready" {
+		s.triggerSend()
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func accountIDParam(c *gin.Context) (int64, bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("账号 ID 无效"))
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Server) addTelegramTarget(c *gin.Context) {
+	accountID, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	if _, err := s.st.GetTelegramAccount(accountID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 账号不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	var req struct {
+		ChatID string `json:"chat_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
+		return
+	}
+	chatID := strings.TrimSpace(req.ChatID)
+	if chatID == "" {
+		writeError(c, http.StatusBadRequest, errors.New("目标/会话 ID 不能为空"))
+		return
+	}
+	title := ""
+	titleCtx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	if resolved, err := s.tg.ResolveTargetTitle(titleCtx, accountID, chatID); err == nil {
+		title = resolved
+	}
+	cancel()
+	target, err := s.st.AddTelegramTarget(accountID, chatID, title)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(c, http.StatusConflict, errors.New("该发送目标已存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusCreated, telegramTargetDTO{
+		ID:        target.ID,
+		AccountID: target.AccountID,
+		ChatID:    target.ChatID,
+		Title:     target.Title,
+		CreatedAt: target.CreatedAt,
+	})
+}
+
+func (s *Server) deleteTelegramTarget(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("目标 ID 无效"))
+		return
+	}
+	if err := s.st.DeleteTelegramTarget(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 发送目标不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) testTelegramTarget(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("目标 ID 无效"))
+		return
+	}
+	target, err := s.st.GetTelegramTarget(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 发送目标不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.tg.SendText(c.Request.Context(), target.AccountID, target.ChatID, "RecGram 测试消息"); err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+func targetToDTO(target store.Target, status recorder.RoomStatus, ok bool) targetDTO {
+	dto := targetDTO{
+		ID:                     target.ID,
+		URL:                    target.URL,
+		Enabled:                target.Enabled,
+		TelegramAccountID:      target.TelegramAccountID,
+		TelegramTargetID:       target.TelegramTargetID,
+		ConvertToMP4:           target.ConvertToMP4,
+		ConvertFailureAction:   target.ConvertFailureAction,
+		MonitorIntervalSeconds: target.MonitorIntervalSeconds,
+		CreatedAt:              target.CreatedAt,
+	}
+	if !ok {
+		dto.RoomName = target.URL
+		dto.Listening = target.Enabled
+		if target.Enabled {
+			dto.Initializing = true
+			dto.HostName = "初始化中..."
+		}
+		return dto
+	}
+	dto.Platform = status.Platform
+	dto.HostName = status.HostName
+	dto.RoomName = status.RoomName
+	dto.Live = status.Status
+	dto.Listening = status.Listening
+	dto.Recording = status.Recording
+	dto.RecordingPreparing = status.RecordingPreparing
+	dto.Initializing = status.Initializing
+	dto.LastError = status.LastError
+	dto.LastStartTime = status.LastStartTime
+	dto.LiveID = status.LiveID
+	return dto
+}
+
+func writeError(c *gin.Context, status int, err error) {
+	c.JSON(status, gin.H{"error": err.Error()})
+}

@@ -1,0 +1,894 @@
+package telegram
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gotd/td/session"
+	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/message"
+	"github.com/gotd/td/telegram/message/styling"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+
+	"github.com/Yeqingky/RecGram/internal/store"
+)
+
+var (
+	// ErrNotConfigured 表示 Telegram 账号尚未完成必要配置.
+	ErrNotConfigured = errors.New("Telegram 未配置")
+	// ErrNotAuthorized 表示 Telegram 账号尚未登录.
+	ErrNotAuthorized = errors.New("Telegram 未登录")
+	// ErrAccountNotFound 表示 Telegram 账号不存在.
+	ErrAccountNotFound = errors.New("Telegram 账号不存在")
+)
+
+// Status 表示 Telegram 账号当前状态.
+type Status struct {
+	Mode       string `json:"mode"`
+	Configured bool   `json:"configured"`
+	Authorized bool   `json:"authorized"`
+	Account    string `json:"account,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// LoginResult 表示用户账号登录流程的当前状态.
+type LoginResult struct {
+	State       string `json:"state"`
+	Message     string `json:"message,omitempty"`
+	ResendAfter int64  `json:"resend_after,omitempty"`
+}
+
+type sessionStorage struct {
+	store       *store.Store
+	accountID   int64
+	fingerprint string
+}
+
+func (s *sessionStorage) LoadSession(context.Context) ([]byte, error) {
+	data, ok, err := s.store.LoadTelegramSession(s.accountID, s.fingerprint)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, session.ErrNotFound
+	}
+	return data, nil
+}
+
+func (s *sessionStorage) StoreSession(_ context.Context, data []byte) error {
+	return s.store.SaveTelegramSession(s.accountID, s.fingerprint, data)
+}
+
+type command struct {
+	ctx    context.Context
+	fn     func(context.Context, *telegram.Client, *worker) (any, error)
+	result chan commandResult
+}
+
+type commandResult struct {
+	value any
+	err   error
+}
+
+type worker struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	storage *sessionStorage
+	cmds    chan command
+
+	cfgMu   sync.RWMutex
+	account store.TelegramAccount
+
+	errMu     sync.RWMutex
+	lastError string
+
+	loginSession *auth.Session
+}
+
+func newWorker(parent context.Context, account store.TelegramAccount, st *store.Store) *worker {
+	ctx, cancel := context.WithCancel(parent)
+	w := &worker{
+		ctx:     ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		storage: &sessionStorage{store: st, accountID: account.ID, fingerprint: accountFingerprint(account)},
+		cmds:    make(chan command, 16),
+		account: account,
+	}
+	go w.run()
+	return w
+}
+
+func (w *worker) config() store.TelegramAccount {
+	w.cfgMu.RLock()
+	defer w.cfgMu.RUnlock()
+	return w.account
+}
+
+func (w *worker) setAccount(account store.TelegramAccount) {
+	w.cfgMu.Lock()
+	w.account = account
+	w.cfgMu.Unlock()
+}
+
+func (w *worker) setError(msg string) {
+	w.errMu.Lock()
+	w.lastError = msg
+	w.errMu.Unlock()
+}
+
+func (w *worker) getError() string {
+	w.errMu.RLock()
+	defer w.errMu.RUnlock()
+	return w.lastError
+}
+
+func (w *worker) do(ctx context.Context, fn func(context.Context, *telegram.Client, *worker) (any, error)) (any, error) {
+	cmd := command{ctx: ctx, fn: fn, result: make(chan commandResult, 1)}
+	select {
+	case w.cmds <- cmd:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-w.ctx.Done():
+		return nil, ErrNotConfigured
+	}
+	select {
+	case res := <-cmd.result:
+		return res.value, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-w.ctx.Done():
+		return nil, ErrNotConfigured
+	}
+}
+
+func (w *worker) stop() {
+	w.cancel()
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (w *worker) run() {
+	defer close(w.done)
+	for {
+		if w.ctx.Err() != nil {
+			return
+		}
+		account := w.config()
+		client := telegram.NewClient(account.APIID, account.APIHash, telegram.Options{
+			SessionStorage: w.storage,
+			NoUpdates:      true,
+		})
+		err := client.Run(w.ctx, func(ctx context.Context) error {
+			w.loginSession = nil
+			if w.config().Mode == "bot" {
+				if _, err := w.ensureAuthorized(ctx, client, true); err != nil {
+					w.setError(err.Error())
+				} else {
+					w.setError("")
+				}
+			}
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case cmd := <-w.cmds:
+					opCtx, cancel := context.WithCancel(cmd.ctx)
+					stop := context.AfterFunc(ctx, cancel)
+					value, cmdErr := cmd.fn(opCtx, client, w)
+					stop()
+					cancel()
+					cmd.result <- commandResult{value: value, err: cmdErr}
+				}
+			}
+		})
+		if w.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			w.setError(err.Error())
+		} else {
+			w.setError("连接已断开")
+		}
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (w *worker) ensureAuthorized(ctx context.Context, client *telegram.Client, allowBotLogin bool) (*auth.Status, error) {
+	status, err := client.Auth().Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	account := w.config()
+	if status.Authorized {
+		return status, nil
+	}
+	if allowBotLogin && account.Mode == "bot" && account.BotToken != "" {
+		if _, err := client.Auth().Bot(ctx, account.BotToken); err != nil {
+			return nil, err
+		}
+		status, err = client.Auth().Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if status.Authorized {
+			return status, nil
+		}
+	}
+	return nil, ErrNotAuthorized
+}
+
+// VideoMeta 表示视频消息的元数据.
+type VideoMeta struct {
+	Duration      time.Duration
+	Width, Height int
+}
+
+func (w *worker) sendFile(ctx context.Context, client *telegram.Client, target, path, caption string, video *VideoMeta) error {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return errors.New("未配置 Telegram 发送目标")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("读取录制文件失败: %w", err)
+	}
+	if info.IsDir() {
+		return errors.New("录制文件不是普通文件")
+	}
+	if info.Size() > 2000*1024*1024 {
+		return errors.New("文件超过 Telegram 单文件 2000 MiB 限制")
+	}
+	if _, err := w.ensureAuthorized(ctx, client, true); err != nil {
+		return err
+	}
+	numericID, isNumeric := parseNumericTarget(target)
+
+	for attempt := 0; attempt < 4; attempt++ {
+		uploaded, err := client.Uploader().FromPath(ctx, path)
+		if err != nil {
+			waited, waitErr := handleFloodWait(ctx, err, attempt)
+			if waitErr != nil {
+				return waitErr
+			}
+			if waited {
+				continue
+			}
+		}
+		builder := message.UploadedDocument(uploaded, styling.Plain(caption)).
+			Filename(filepath.Base(path))
+		var document message.MediaOption
+		if video != nil {
+			document = builder.
+				Video().
+				SupportsStreaming().
+				Resolution(video.Width, video.Height).
+				Duration(video.Duration)
+		} else {
+			document = builder.ForceFile(true)
+		}
+		sender := message.NewSender(client.API()).WithUploader(client.Uploader())
+		var sendErr error
+		if isNumeric {
+			peer, err := resolveNumericPeer(ctx, client.API(), numericID, w.config().Mode == "bot")
+			if err != nil {
+				return err
+			}
+			_, sendErr = sender.To(peer).Media(ctx, document)
+		} else {
+			_, sendErr = sender.Resolve(target).Media(ctx, document)
+		}
+		if sendErr == nil {
+			return nil
+		}
+		waited, waitErr := handleFloodWait(ctx, sendErr, attempt)
+		if waitErr != nil {
+			return waitErr
+		}
+		if !waited {
+			return sendErr
+		}
+	}
+	return errors.New("Telegram 上传失败: 重试次数过多")
+}
+
+func (w *worker) sendText(ctx context.Context, client *telegram.Client, target, text string) error {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return errors.New("未配置 Telegram 发送目标")
+	}
+	if _, err := w.ensureAuthorized(ctx, client, true); err != nil {
+		return err
+	}
+	sender := message.NewSender(client.API())
+	numericID, isNumeric := parseNumericTarget(target)
+	for attempt := 0; attempt < 4; attempt++ {
+		var sendErr error
+		if isNumeric {
+			peer, err := resolveNumericPeer(ctx, client.API(), numericID, w.config().Mode == "bot")
+			if err != nil {
+				return err
+			}
+			_, sendErr = sender.To(peer).Text(ctx, text)
+		} else {
+			_, sendErr = sender.Resolve(target).Text(ctx, text)
+		}
+		if sendErr == nil {
+			return nil
+		}
+		waited, waitErr := handleFloodWait(ctx, sendErr, attempt)
+		if waitErr != nil {
+			return waitErr
+		}
+		if !waited {
+			return sendErr
+		}
+	}
+	return errors.New("Telegram 发送失败: 重试次数过多")
+}
+
+func parseNumericTarget(target string) (int64, bool) {
+	if id, err := strconv.ParseInt(target, 10, 64); err == nil {
+		return id, true
+	}
+	return 0, false
+}
+
+func handleFloodWait(ctx context.Context, err error, attempt int) (bool, error) {
+	wait, ok := tgerr.AsFloodWait(err)
+	if !ok {
+		return false, err
+	}
+	if attempt >= 3 {
+		return false, err
+	}
+	if wait > 2*time.Minute {
+		return false, fmt.Errorf("Telegram 触发限流, 需要等待 %s: %w", wait, err)
+	}
+	timer := time.NewTimer(wait + time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func resolveNumericPeer(ctx context.Context, api *tg.Client, id int64, isBot bool) (tg.InputPeerClass, error) {
+	var channelID int64
+	if id <= -1000000000000 {
+		channelID = -id - 1000000000000
+	}
+	if isBot {
+		switch {
+		case channelID != 0:
+			if peer, err := resolveChannelByID(ctx, api, channelID); err == nil {
+				return peer, nil
+			}
+			return nil, fmt.Errorf("无法解析目标 %d: 请确认机器人已加入该频道或群组并拥有发言权限, 或改用 @username / t.me 链接", id)
+		case id < 0:
+			return &tg.InputPeerChat{ChatID: -id}, nil
+		case id > 0:
+			users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUser{UserID: id, AccessHash: 0}})
+			if err == nil {
+				for _, u := range users {
+					if user, ok := u.AsNotEmpty(); ok && user.ID == id {
+						return user.AsInputPeer(), nil
+					}
+				}
+			}
+			return nil, fmt.Errorf("无法解析目标用户 %d: 请确认该用户曾与机器人对话, 或改用 @username", id)
+		}
+	}
+	dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+		OffsetPeer: &tg.InputPeerEmpty{},
+		Limit:      100,
+	})
+	if err == nil {
+		var chats []tg.ChatClass
+		var users []tg.UserClass
+		switch d := dialogs.(type) {
+		case *tg.MessagesDialogs:
+			chats, users = d.Chats, d.Users
+		case *tg.MessagesDialogsSlice:
+			chats, users = d.Chats, d.Users
+		}
+		for _, chat := range chats {
+			switch c := chat.(type) {
+			case *tg.Channel:
+				if channelID != 0 && c.ID == channelID {
+					return c.AsInputPeer(), nil
+				}
+				if id < 0 && c.ID == -id {
+					return c.AsInputPeer(), nil
+				}
+			case *tg.Chat:
+				if id < 0 && c.ID == -id {
+					return c.AsInputPeer(), nil
+				}
+			}
+		}
+		for _, u := range users {
+			user, ok := u.AsNotEmpty()
+			if ok && user.ID == id {
+				return user.AsInputPeer(), nil
+			}
+		}
+	}
+	if channelID != 0 {
+		if peer, err := resolveChannelByID(ctx, api, channelID); err == nil {
+			return peer, nil
+		}
+		return nil, fmt.Errorf("未在会话列表中找到目标 %d, 请先将账号加入目标频道或群组并确保有发言权限", id)
+	}
+	if id < 0 {
+		return &tg.InputPeerChat{ChatID: -id}, nil
+	}
+	return nil, fmt.Errorf("未在会话列表中找到目标用户 %d", id)
+}
+
+func fetchPeerTitle(ctx context.Context, api *tg.Client, peer tg.InputPeerClass) (string, error) {
+	switch p := peer.(type) {
+	case *tg.InputPeerChannel:
+		result, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
+			&tg.InputChannel{ChannelID: p.ChannelID, AccessHash: p.AccessHash},
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, chat := range result.GetChats() {
+			if channel, ok := chat.(*tg.Channel); ok && channel.ID == p.ChannelID {
+				if channel.Title != "" {
+					return channel.Title, nil
+				}
+				if channel.Username != "" {
+					return channel.Username, nil
+				}
+			}
+		}
+	case *tg.InputPeerChat:
+		result, err := api.MessagesGetChats(ctx, []int64{p.ChatID})
+		if err != nil {
+			return "", err
+		}
+		for _, chat := range result.GetChats() {
+			if c, ok := chat.(*tg.Chat); ok && c.ID == p.ChatID && c.Title != "" {
+				return c.Title, nil
+			}
+		}
+	case *tg.InputPeerUser:
+		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{
+			&tg.InputUser{UserID: p.UserID, AccessHash: p.AccessHash},
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range users {
+			if user, ok := entry.AsNotEmpty(); ok && user.ID == p.UserID {
+				if user.Username != "" {
+					return "@" + user.Username, nil
+				}
+				return userDisplayName(user), nil
+			}
+		}
+	}
+	return "", errors.New("未找到频道/群组名称")
+}
+
+func (w *worker) resolveTargetTitle(ctx context.Context, client *telegram.Client, target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", errors.New("未配置 Telegram 发送目标")
+	}
+	var peer tg.InputPeerClass
+	var err error
+	if numericID, ok := parseNumericTarget(target); ok {
+		peer, err = resolveNumericPeer(ctx, client.API(), numericID, w.config().Mode == "bot")
+	} else {
+		peer, err = message.NewSender(client.API()).Resolve(target).AsInputPeer(ctx)
+	}
+	if err != nil {
+		return "", err
+	}
+	return fetchPeerTitle(ctx, client.API(), peer)
+}
+
+func resolveChannelByID(ctx context.Context, api *tg.Client, channelID int64) (tg.InputPeerClass, error) {
+	result, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
+		&tg.InputChannel{ChannelID: channelID, AccessHash: 0},
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, chat := range result.GetChats() {
+		channel, ok := chat.(*tg.Channel)
+		if !ok || channel.ID != channelID {
+			continue
+		}
+		if _, ok := channel.GetAccessHash(); !ok {
+			return nil, errors.New("频道缺少 access_hash")
+		}
+		return channel.AsInputPeer(), nil
+	}
+	return nil, errors.New("未找到频道")
+}
+
+// Service 管理多个 Telegram 账号的客户端、登录流程与文件发送.
+type Service struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	st     *store.Store
+
+	configMu sync.Mutex
+	mu       sync.RWMutex
+	accounts map[int64]store.TelegramAccount
+	workers  map[int64]*worker
+}
+
+// NewService 创建 Telegram 服务.
+func NewService(parent context.Context, st *store.Store) *Service {
+	ctx, cancel := context.WithCancel(parent)
+	return &Service{
+		ctx:      ctx,
+		cancel:   cancel,
+		st:       st,
+		accounts: make(map[int64]store.TelegramAccount),
+		workers:  make(map[int64]*worker),
+	}
+}
+
+// Close 关闭 Telegram 服务.
+func (s *Service) Close() {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.mu.Lock()
+	workers := make([]*worker, 0, len(s.workers))
+	for _, w := range s.workers {
+		workers = append(workers, w)
+	}
+	s.workers = make(map[int64]*worker)
+	s.accounts = make(map[int64]store.TelegramAccount)
+	s.mu.Unlock()
+	for _, w := range workers {
+		w.stop()
+	}
+	s.cancel()
+}
+
+// Configure 新增或更新一个 Telegram 账号的运行配置.
+func (s *Service) Configure(account store.TelegramAccount) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	oldWorker := s.workers[account.ID]
+	oldAccount, hadAccount := s.accounts[account.ID]
+	s.accounts[account.ID] = account
+	valid := accountValid(account)
+	if oldWorker != nil && hadAccount && oldAccount.Mode == account.Mode &&
+		accountFingerprint(oldAccount) == accountFingerprint(account) && valid {
+		oldWorker.setAccount(account)
+		s.mu.Unlock()
+		return nil
+	}
+	if oldWorker != nil {
+		delete(s.workers, account.ID)
+	}
+	s.mu.Unlock()
+
+	if oldWorker != nil {
+		oldWorker.stop()
+	}
+	if !valid {
+		return nil
+	}
+	w := newWorker(s.ctx, account, s.st)
+	s.mu.Lock()
+	s.workers[account.ID] = w
+	s.mu.Unlock()
+	return nil
+}
+
+// RemoveAccount 停止并移除一个 Telegram 账号运行实例.
+func (s *Service) RemoveAccount(accountID int64) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.mu.Lock()
+	w := s.workers[accountID]
+	delete(s.workers, accountID)
+	delete(s.accounts, accountID)
+	s.mu.Unlock()
+	if w != nil {
+		w.stop()
+	}
+}
+
+// Status 查询指定账号状态.
+func (s *Service) Status(ctx context.Context, accountID int64) Status {
+	s.mu.RLock()
+	account, hadAccount := s.accounts[accountID]
+	w := s.workers[accountID]
+	s.mu.RUnlock()
+	status := Status{Mode: account.Mode, Configured: hadAccount && accountValid(account)}
+	if !hadAccount {
+		status.Error = ErrAccountNotFound.Error()
+		return status
+	}
+	if w == nil {
+		if status.Configured {
+			status.Error = "Telegram 客户端未就绪"
+		} else {
+			status.Error = ErrNotConfigured.Error()
+		}
+		return status
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	value, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		authStatus, err := client.Auth().Status(clientCtx)
+		if err != nil {
+			return nil, err
+		}
+		res := Status{Mode: w.config().Mode, Configured: true, Authorized: authStatus.Authorized}
+		if authStatus.Authorized {
+			res.Account = userDisplayName(authStatus.User)
+		} else if workerErr := w.getError(); workerErr != "" {
+			res.Error = workerErr
+		}
+		return res, nil
+	})
+	if err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	result, ok := value.(Status)
+	if !ok {
+		status.Error = "Telegram 状态返回异常"
+		return status
+	}
+	return result
+}
+
+// StartLogin 为指定用户账号发送登录验证码.
+func (s *Service) StartLogin(ctx context.Context, accountID int64) (LoginResult, error) {
+	return s.runLogin(ctx, accountID, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		account := w.config()
+		if account.Mode != "user" {
+			return nil, errors.New("当前不是用户账号模式")
+		}
+		loginCtx, cancel := context.WithTimeout(clientCtx, 30*time.Second)
+		defer cancel()
+		status, err := client.Auth().Status(loginCtx)
+		if err != nil {
+			return nil, err
+		}
+		if status.Authorized {
+			w.loginSession = nil
+			return LoginResult{State: "ready", Message: userDisplayName(status.User)}, nil
+		}
+		w.loginSession = auth.NewSession(client.Auth(), account.Phone, auth.SessionOptions{})
+		state, err := w.loginSession.Start(loginCtx)
+		if err != nil {
+			w.loginSession = nil
+			return nil, friendlyAuthError(err)
+		}
+		return loginResultFromState(w, state), nil
+	})
+}
+
+// SubmitCode 提交指定用户账号的登录验证码.
+func (s *Service) SubmitCode(ctx context.Context, accountID int64, code string) (LoginResult, error) {
+	return s.runLogin(ctx, accountID, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		if w.loginSession == nil {
+			return nil, errors.New("请先发送验证码")
+		}
+		loginCtx, cancel := context.WithTimeout(clientCtx, 30*time.Second)
+		defer cancel()
+		state, err := w.loginSession.Code(loginCtx, strings.TrimSpace(code))
+		if err != nil {
+			return nil, friendlyAuthError(err)
+		}
+		return loginResultFromState(w, state), nil
+	})
+}
+
+// SubmitPassword 提交指定用户账号的两步验证密码.
+func (s *Service) SubmitPassword(ctx context.Context, accountID int64, secret string) (LoginResult, error) {
+	return s.runLogin(ctx, accountID, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		if w.loginSession == nil {
+			return nil, errors.New("请先发送验证码")
+		}
+		loginCtx, cancel := context.WithTimeout(clientCtx, 30*time.Second)
+		defer cancel()
+		state, err := w.loginSession.Password(loginCtx, auth.PasswordHashFor([]byte(secret)))
+		if err != nil {
+			return nil, friendlyAuthError(err)
+		}
+		return loginResultFromState(w, state), nil
+	})
+}
+
+func (s *Service) runLogin(ctx context.Context, accountID int64, fn func(context.Context, *telegram.Client, *worker) (any, error)) (LoginResult, error) {
+	w := s.getWorker(accountID)
+	if w == nil {
+		return LoginResult{}, ErrNotConfigured
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	value, err := w.do(opCtx, fn)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	result, ok := value.(LoginResult)
+	if !ok {
+		return LoginResult{}, errors.New("Telegram 登录返回异常")
+	}
+	return result, nil
+}
+
+// SendFile 通过指定账号发送录制文件.
+func (s *Service) SendFile(ctx context.Context, accountID int64, targetChat, path, caption string) error {
+	w := s.getWorker(accountID)
+	if w == nil {
+		return ErrNotConfigured
+	}
+	_, err := w.do(ctx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, nil)
+	})
+	return err
+}
+
+// SendVideo 通过指定账号发送视频文件.
+func (s *Service) SendVideo(ctx context.Context, accountID int64, targetChat, path, caption string, meta VideoMeta) error {
+	w := s.getWorker(accountID)
+	if w == nil {
+		return ErrNotConfigured
+	}
+	_, err := w.do(ctx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		return nil, w.sendFile(clientCtx, client, targetChat, path, caption, &meta)
+	})
+	return err
+}
+
+// ResolveTargetTitle 解析发送目标对应的频道/群组名称.
+func (s *Service) ResolveTargetTitle(ctx context.Context, accountID int64, targetChat string) (string, error) {
+	w := s.getWorker(accountID)
+	if w == nil {
+		return "", ErrNotConfigured
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	value, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		if _, err := w.ensureAuthorized(clientCtx, client, true); err != nil {
+			return nil, err
+		}
+		return w.resolveTargetTitle(clientCtx, client, targetChat)
+	})
+	if err != nil {
+		return "", err
+	}
+	title, _ := value.(string)
+	return title, nil
+}
+
+// SendText 通过指定账号发送文本消息.
+func (s *Service) SendText(ctx context.Context, accountID int64, targetChat, text string) error {
+	w := s.getWorker(accountID)
+	if w == nil {
+		return ErrNotConfigured
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		return nil, w.sendText(clientCtx, client, targetChat, text)
+	})
+	return err
+}
+
+func (s *Service) getWorker(accountID int64) *worker {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.workers[accountID]
+}
+
+func loginResultFromState(w *worker, state auth.State) LoginResult {
+	switch s := state.(type) {
+	case auth.Ready:
+		w.loginSession = nil
+		account := ""
+		if user, ok := s.Authorization.User.AsNotEmpty(); ok {
+			account = userDisplayName(user)
+		}
+		return LoginResult{State: "ready", Message: account}
+	case auth.WaitCode:
+		res := LoginResult{State: "code", Message: "验证码已发送"}
+		if !s.ResendAfter.IsZero() {
+			res.ResendAfter = s.ResendAfter.Unix()
+		}
+		return res
+	case auth.WaitPassword:
+		return LoginResult{State: "password", Message: "需要两步验证密码"}
+	case auth.WaitRegistration:
+		return LoginResult{State: "registration", Message: "该手机号尚未注册 Telegram 账号"}
+	case auth.WaitEmailAddress:
+		return LoginResult{State: "email", Message: "需要绑定邮箱, 暂不支持"}
+	case auth.WaitEmailCode:
+		return LoginResult{State: "email", Message: "需要邮箱验证码, 暂不支持"}
+	default:
+		return LoginResult{State: "unknown", Message: fmt.Sprintf("未支持的登录状态: %T", state)}
+	}
+}
+
+func friendlyAuthError(err error) error {
+	switch {
+	case tgerr.Is(err, "PHONE_CODE_INVALID"):
+		return errors.New("验证码错误")
+	case tgerr.Is(err, "PHONE_CODE_EXPIRED"):
+		return errors.New("验证码已过期, 请重新发送")
+	case tgerr.Is(err, "PHONE_CODE_EMPTY"):
+		return errors.New("验证码不能为空")
+	case tgerr.Is(err, "PASSWORD_HASH_INVALID"):
+		return errors.New("两步验证密码错误")
+	case tgerr.Is(err, "PHONE_NUMBER_INVALID"):
+		return errors.New("手机号格式无效")
+	case tgerr.Is(err, "PHONE_NUMBER_BANNED"):
+		return errors.New("该手机号已被 Telegram 封禁")
+	case tgerr.Is(err, "AUTH_KEY_UNREGISTERED"):
+		return errors.New("登录会话已失效, 请重新发送验证码")
+	default:
+		return err
+	}
+}
+
+func userDisplayName(user *tg.User) string {
+	if user == nil {
+		return ""
+	}
+	if user.Username != "" {
+		return "@" + user.Username
+	}
+	name := strings.TrimSpace(user.FirstName + " " + user.LastName)
+	if name != "" {
+		return name
+	}
+	return strconv.FormatInt(user.ID, 10)
+}
+
+func accountValid(account store.TelegramAccount) bool {
+	if account.APIID <= 0 || strings.TrimSpace(account.APIHash) == "" {
+		return false
+	}
+	switch account.Mode {
+	case "bot":
+		return strings.TrimSpace(account.BotToken) != ""
+	case "user":
+		return strings.TrimSpace(account.Phone) != ""
+	default:
+		return false
+	}
+}
+
+func accountFingerprint(account store.TelegramAccount) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%d|%s|%s|%s", account.Mode, account.APIID, account.APIHash, account.BotToken, account.Phone)
+	return hex.EncodeToString(h.Sum(nil))
+}
