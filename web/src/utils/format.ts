@@ -25,6 +25,24 @@ export function formatTime(unixSeconds?: number): string {
   )}`;
 }
 
+export function formatElapsedTime(
+  startUnixSeconds: number | undefined,
+  nowMs: number,
+): string {
+  if (!startUnixSeconds) {
+    return '00:00';
+  }
+  const totalSeconds = Math.max(0, Math.floor(nowMs / 1000) - startUnixSeconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;

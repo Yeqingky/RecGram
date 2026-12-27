@@ -55,6 +55,7 @@ type RoomStatus struct {
 	Recording          bool   `json:"recording"`
 	RecordingPreparing bool   `json:"recording_preparing"`
 	RecordingQueued    bool   `json:"recording_queued"`
+	RecordingSize      int64  `json:"recording_size,omitempty"`
 	FileName           string `json:"file_name,omitempty"`
 	Initializing       bool   `json:"initializing"`
 	LastError          string `json:"last_error,omitempty"`
@@ -66,6 +67,7 @@ type Options struct {
 	OutputDir string
 	Interval  time.Duration
 	OnRecord  func(RecordingEvent)
+	OnChange  func()
 	NewLive   LiveFactory
 }
 
@@ -75,6 +77,7 @@ type Manager struct {
 	interval      time.Duration
 	partSizeLimit int64
 	onRecord      func(RecordingEvent)
+	onChange      func()
 	newLive       LiveFactory
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -114,6 +117,7 @@ func NewManager(opts Options) (*Manager, error) {
 		outputDir:        outputDir,
 		interval:         interval,
 		onRecord:         opts.OnRecord,
+		onChange:         opts.OnChange,
 		newLive:          opts.NewLive,
 		ctx:              ctx,
 		cancel:           cancel,
@@ -128,6 +132,15 @@ func (m *Manager) SetOnRecord(fn func(RecordingEvent)) {
 	m.mu.Lock()
 	m.onRecord = fn
 	m.mu.Unlock()
+}
+
+func (m *Manager) notifyChange() {
+	m.mu.Lock()
+	fn := m.onChange
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // SetDefaultInterval 设置新监听目标的默认检测间隔.
@@ -324,6 +337,7 @@ func (m *Manager) AddTarget(rawURL string, enabled bool, interval time.Duration)
 		defer m.wg.Done()
 		r.run()
 	}()
+	m.notifyChange()
 	return r.status(), nil
 }
 
@@ -342,6 +356,7 @@ func (m *Manager) RemoveTarget(rawURL string) error {
 	delete(m.runners, urlStr)
 	m.mu.Unlock()
 	r.stop()
+	m.notifyChange()
 	return nil
 }
 
@@ -434,6 +449,7 @@ type runner struct {
 	preparing   bool
 	queued      bool
 	fileName    string
+	recordPaths []string
 	lastStart   time.Time
 	recCancel   context.CancelFunc
 	recDone     chan struct{}
@@ -476,6 +492,7 @@ func (r *runner) run() {
 			r.recording = false
 			r.queued = false
 			r.mu.Unlock()
+			r.manager.notifyChange()
 			select {
 			case <-r.ctx.Done():
 				return
@@ -525,6 +542,7 @@ func (r *runner) wakeUp() {
 }
 
 func (r *runner) pollOnce() {
+	defer r.manager.notifyChange()
 	reqCtx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
 	info, err := r.live.GetInfo(reqCtx)
 	cancel()
@@ -581,6 +599,7 @@ func (r *runner) startRecording() {
 	hostName := r.hostName
 	roomName := r.roomName
 	r.mu.Unlock()
+	r.manager.notifyChange()
 	go r.recordLoop(recCtx, done, hostName, roomName)
 }
 
@@ -594,10 +613,12 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 		r.preparing = false
 		r.recording = false
 		r.fileName = ""
+		r.recordPaths = nil
 		if finalErr != nil && r.ctx.Err() == nil {
 			r.lastError = finalErr.Error()
 		}
 		r.mu.Unlock()
+		r.manager.notifyChange()
 		r.manager.releaseRecording(r.url)
 	}()
 
@@ -628,8 +649,10 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 	r.mu.Lock()
 	r.preparing = false
 	r.recording = true
+	r.recordPaths = nil
 	r.lastStart = time.Now()
 	r.mu.Unlock()
+	r.manager.notifyChange()
 
 	source := stream.Source{
 		URL:     selected.URL,
@@ -639,7 +662,9 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 	paths, err := stream.RecordWithStart(recCtx, source, basePath, partSizeLimit, func(outputPath string) {
 		r.mu.Lock()
 		r.fileName = filepath.Base(outputPath)
+		r.recordPaths = append(r.recordPaths, outputPath)
 		r.mu.Unlock()
+		r.manager.notifyChange()
 	})
 	if recCtx.Err() != nil {
 		err = nil
@@ -711,6 +736,7 @@ func (r *runner) setEnabled(enabled bool) {
 	r.mu.Lock()
 	r.enabled = enabled
 	r.mu.Unlock()
+	r.manager.notifyChange()
 	select {
 	case r.wake <- struct{}{}:
 	default:
@@ -719,21 +745,10 @@ func (r *runner) setEnabled(enabled bool) {
 
 func (r *runner) status() RoomStatus {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	initializing := r.enabled && !r.initialized
 	hostName := r.hostName
-	if hostName == "" {
-		switch {
-		case initializing:
-			hostName = "初始化中..."
-		case r.enabled:
-			hostName = "获取失败"
-		}
-	}
 	roomName := r.roomName
-	if roomName == "" {
-		roomName = r.url
-	}
+	paths := append([]string(nil), r.recordPaths...)
 	status := RoomStatus{
 		URL:                r.url,
 		LiveID:             r.liveID,
@@ -751,6 +766,24 @@ func (r *runner) status() RoomStatus {
 	}
 	if !r.lastStart.IsZero() {
 		status.LastStartTime = r.lastStart.Unix()
+	}
+	r.mu.RUnlock()
+	if hostName == "" {
+		switch {
+		case initializing:
+			hostName = "初始化中..."
+		case status.Listening:
+			hostName = "获取失败"
+		}
+		status.HostName = hostName
+	}
+	if roomName == "" {
+		status.RoomName = r.url
+	}
+	for _, path := range paths {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			status.RecordingSize += info.Size()
+		}
 	}
 	return status
 }

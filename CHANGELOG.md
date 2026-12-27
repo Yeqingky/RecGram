@@ -50,3 +50,6 @@
 - Telegram 账号登录状态 (`authorized`、`account`、`user_id`、`premium`) 持久化到数据库, 账号列表与队列逻辑直接读取数据库; 登录成功, worker 初始化/鉴权与操作列刷新按钮同步更新状态; 发送失败时直接返回错误.
 - FFmpeg 转码改为写入 `.part-*.mp4` 临时文件, 完成后 fsync 并原子改名到最终路径, 失败或中断时删除临时文件; 服务启动时清理残留的 `.part-*.mp4` 与 `.concat-*.txt`.
 - SQLite 显式启用 `synchronous=FULL`.
+- 监听目标列表与任务队列改为 SSE 推送 (`GET /api/events/targets` 与 `GET /api/events/task-queue`), 监听目标每 5 秒推送一次快照, 前端移除定时轮询.
+- 监听目标录制中状态显示已录制时长 (`录制中(时长)`), 前端基于 `last_start_time` 每秒本地计算.
+- 任务队列的录制队列显示实时文件大小, 累加当前录制的全部分片大小.

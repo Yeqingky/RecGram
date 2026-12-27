@@ -16,7 +16,8 @@ import {
   type Target,
   type TelegramAccount,
 } from '@/services/api';
-import { errorMessage } from '@/utils/format';
+import { useEventStream } from '@/hooks/useEventStream';
+import { errorMessage, formatElapsedTime } from '@/utils/format';
 import {
   Link as LinkIcon,
   Loader2,
@@ -40,6 +41,7 @@ export default function TargetsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [switchingId, setSwitchingId] = useState<number | null>(null);
   const [editingTarget, setEditingTarget] = useState<Target | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   const refresh = useCallback(async (showLoading = false) => {
     if (showLoading) {
@@ -72,12 +74,14 @@ export default function TargetsPage() {
       .getSettings()
       .then(setSettings)
       .catch(() => {});
-    const timer = window.setInterval(() => {
-      refresh();
-      refreshAccounts();
-    }, 4000);
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [refresh, refreshAccounts]);
+
+  useEventStream<Target[]>('/api/events/targets', (data) => {
+    setTargets(data);
+    setLoading(false);
+  });
 
   const handleAdd = async () => {
     const value = url.trim();
@@ -141,7 +145,15 @@ export default function TargetsPage() {
       return <StatusText tone="danger">已暂停</StatusText>;
     }
     if (target.recording) {
-      return <StatusText tone="success">录制中</StatusText>;
+      return (
+        <StatusText tone="success">
+          录制中(
+          {target.last_start_time
+            ? formatElapsedTime(target.last_start_time, now)
+            : '00:00'}
+          )
+        </StatusText>
+      );
     }
     if (target.recording_preparing) {
       return <StatusText tone="success">准备录制</StatusText>;

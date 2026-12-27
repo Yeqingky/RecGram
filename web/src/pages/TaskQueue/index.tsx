@@ -9,6 +9,7 @@ import {
   type QueueTaskItem,
   type TaskQueue,
 } from '@/services/api';
+import { useEventStream } from '@/hooks/useEventStream';
 import { errorMessage, formatBytes, formatTime } from '@/utils/format';
 import { Loader2, RefreshCw, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -54,9 +55,12 @@ export default function TaskQueuePage() {
 
   useEffect(() => {
     refresh(true);
-    const timer = window.setInterval(() => refresh(), 3000);
-    return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEventStream<TaskQueue>('/api/events/task-queue', (data) => {
+    setQueue(data);
+    setLoading(false);
+  });
 
   const handleRetry = async (item: QueueTaskItem) => {
     setRetryingId(item.queue_task_id);

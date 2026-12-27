@@ -24,17 +24,21 @@ import (
 
 // Server 聚合录制管理、Telegram 服务与 HTTP API.
 type Server struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	st          *store.Store
-	dataDir     string
-	rec         *recorder.Manager
-	tg          *telegram.Service
-	router      *gin.Engine
-	convertWake chan struct{}
-	sendWake    chan struct{}
-	wg          sync.WaitGroup
-	queueSyncMu sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	st           *store.Store
+	dataDir      string
+	rec          *recorder.Manager
+	tg           *telegram.Service
+	router       *gin.Engine
+	convertWake  chan struct{}
+	sendWake     chan struct{}
+	targetWake   chan struct{}
+	queueWake    chan struct{}
+	targetBroker *sseBroker
+	queueBroker  *sseBroker
+	wg           sync.WaitGroup
+	queueSyncMu  sync.Mutex
 
 	taskMu         sync.Mutex
 	convertTasks   map[int64]activeTask
@@ -57,6 +61,10 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		dataDir:        dataDir,
 		convertWake:    make(chan struct{}, 1),
 		sendWake:       make(chan struct{}, 1),
+		targetWake:     make(chan struct{}, 1),
+		queueWake:      make(chan struct{}, 1),
+		targetBroker:   newSSEBroker(),
+		queueBroker:    newSSEBroker(),
 		convertTasks:   make(map[int64]activeTask),
 		sendTasks:      make(map[int64]activeTask),
 		convertBlocked: make(map[int64]time.Time),
@@ -65,7 +73,10 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		OutputDir: filepath.Join(dataDir, "recordings"),
 		Interval:  interval,
 		OnRecord:  s.handleRecordingEvent,
-		NewLive:   bililive.New,
+		OnChange: func() {
+			s.triggerQueueUpdate()
+		},
+		NewLive: bililive.New,
 	})
 	if err != nil {
 		cancel()
@@ -99,7 +110,11 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		log.Printf("清理转码临时文件失败: %v", err)
 	}
 	s.setupRouter()
-	s.wg.Add(3)
+	s.wg.Add(4)
+	go func() {
+		defer s.wg.Done()
+		s.eventLoop()
+	}()
 	go func() {
 		defer s.wg.Done()
 		s.convertLoop()
@@ -175,11 +190,26 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
+func (s *Server) triggerTargetUpdate() {
+	select {
+	case s.targetWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) triggerQueueUpdate() {
+	select {
+	case s.queueWake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Server) triggerConvert() {
 	select {
 	case s.convertWake <- struct{}{}:
 	default:
 	}
+	s.triggerQueueUpdate()
 }
 
 func (s *Server) triggerSend() {
@@ -187,6 +217,7 @@ func (s *Server) triggerSend() {
 	case s.sendWake <- struct{}{}:
 	default:
 	}
+	s.triggerQueueUpdate()
 }
 
 func (s *Server) triggerQueues() {
@@ -276,6 +307,7 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 			log.Printf("保存发送队列任务失败: %v", err)
 		}
 	}
+	s.triggerQueueUpdate()
 }
 
 func (s *Server) ensureRecordingTaskForEvent(rec store.Recording, finishedAt int64) (int64, error) {
@@ -620,6 +652,7 @@ func (s *Server) convertLoop() {
 			rec.Status = "converting"
 			s.addConvertTask(rec, taskRowID)
 			s.clearConvertBlocked(rec.ID)
+			s.triggerQueueUpdate()
 			s.wg.Add(1)
 			go s.runConvertTask(rec, taskRowID, taskSettings)
 		}
@@ -885,6 +918,7 @@ func (s *Server) sendLoop() {
 			}
 			rec.Status = "uploading"
 			s.addSendTask(rec, taskRowID)
+			s.triggerQueueUpdate()
 			s.wg.Add(1)
 			go s.runSendTask(rec, taskRowID, taskSettings)
 		}
@@ -1014,5 +1048,7 @@ func (s *Server) runCleanup() {
 	}
 	if err := s.st.CleanupQueueHistory(days, time.Now()); err != nil {
 		log.Printf("清理已完成队列失败: %v", err)
+		return
 	}
+	s.triggerQueueUpdate()
 }

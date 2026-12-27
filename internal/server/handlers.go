@@ -132,6 +132,8 @@ func (s *Server) setupRouter() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 	api := r.Group("/api")
+	api.GET("/events/targets", s.streamTargets)
+	api.GET("/events/task-queue", s.streamTaskQueue)
 	api.GET("/targets", s.listTargets)
 	api.POST("/targets", s.addTarget)
 	api.PATCH("/targets/:id", s.updateTarget)
@@ -156,11 +158,10 @@ func (s *Server) setupRouter() {
 	s.router = r
 }
 
-func (s *Server) listTargets(c *gin.Context) {
+func (s *Server) buildTargets() ([]targetDTO, error) {
 	targets, err := s.st.ListTargets()
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
+		return nil, err
 	}
 	runtimeMap := map[string]recorder.RoomStatus{}
 	for _, status := range s.rec.Rooms() {
@@ -170,6 +171,15 @@ func (s *Server) listTargets(c *gin.Context) {
 	for _, target := range targets {
 		status, ok := runtimeMap[target.URL]
 		result = append(result, targetToDTO(target, status, ok))
+	}
+	return result, nil
+}
+
+func (s *Server) listTargets(c *gin.Context) {
+	result, err := s.buildTargets()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
 	}
 	c.JSON(http.StatusOK, result)
 }
@@ -371,6 +381,7 @@ func (s *Server) deleteTarget(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	s.triggerQueueUpdate()
 	c.Status(http.StatusNoContent)
 }
 
@@ -610,28 +621,32 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 }
 
 func (s *Server) getTaskQueue(c *gin.Context) {
-	if err := s.syncRecordingQueueTasks(); err != nil {
+	queue, err := s.buildTaskQueue()
+	if err != nil {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	c.JSON(http.StatusOK, queue)
+}
+
+func (s *Server) buildTaskQueue() (taskQueueDTO, error) {
+	if err := s.syncRecordingQueueTasks(); err != nil {
+		return taskQueueDTO{}, err
+	}
 	if err := s.syncPendingStageTasks(); err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
+		return taskQueueDTO{}, err
 	}
 	recordingQueue, err := s.buildQueue("recording")
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
+		return taskQueueDTO{}, err
 	}
 	convertQueue, err := s.buildQueue("convert")
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
+		return taskQueueDTO{}, err
 	}
 	sendQueue, err := s.buildQueue("send")
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, err)
-		return
+		return taskQueueDTO{}, err
 	}
 	codeSet := make(map[string]bool)
 	collectTaskCodes(recordingQueue, codeSet)
@@ -645,8 +660,7 @@ func (s *Server) getTaskQueue(c *gin.Context) {
 	if len(codes) > 0 {
 		relatedTasks, err := s.st.ListQueueTasksByCodes(codes)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, err)
-			return
+			return taskQueueDTO{}, err
 		}
 		for _, task := range relatedTasks {
 			if task.TaskCode == "" {
@@ -655,12 +669,12 @@ func (s *Server) getTaskQueue(c *gin.Context) {
 			associations[task.TaskCode] = append(associations[task.TaskCode], s.queueTaskHistoryToDTO(task))
 		}
 	}
-	c.JSON(http.StatusOK, taskQueueDTO{
+	return taskQueueDTO{
 		Recording:    recordingQueue,
 		Convert:      convertQueue,
 		Send:         sendQueue,
 		Associations: associations,
-	})
+	}, nil
 }
 
 func collectTaskCodes(queue queueDTO, codes map[string]bool) {
@@ -704,11 +718,24 @@ func (s *Server) buildQueue(queue string) (queueDTO, error) {
 	if err != nil {
 		return queueDTO{}, err
 	}
+	recordingSizes := map[string]int64{}
+	if queue == "recording" {
+		for _, room := range s.rec.Rooms() {
+			if room.Recording {
+				recordingSizes[room.URL] = room.RecordingSize
+			}
+		}
+	}
 	active := make([]queueTaskDTO, 0)
 	queued := make([]queueTaskDTO, 0)
 	for _, task := range unfinished {
 		dto := s.queueTaskHistoryToDTO(task)
 		if dto.State == "active" {
+			if queue == "recording" {
+				if size, ok := recordingSizes[task.TargetURL]; ok {
+					dto.FileSize = size
+				}
+			}
 			active = append(active, dto)
 		} else {
 			queued = append(queued, dto)
