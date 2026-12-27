@@ -65,7 +65,6 @@ func (b *sseBroker) publish(data []byte, force bool) {
 }
 
 func (s *Server) eventLoop() {
-	defer s.wg.Done()
 	targetTicker := time.NewTicker(5 * time.Second)
 	defer targetTicker.Stop()
 	queueTicker := time.NewTicker(time.Second)

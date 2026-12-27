@@ -53,3 +53,4 @@
 - 监听目标列表与任务队列改为 SSE 推送 (`GET /api/events/targets` 与 `GET /api/events/task-queue`), 监听目标每 5 秒推送一次快照, 前端移除定时轮询.
 - 监听目标录制中状态显示已录制时长 (`录制中(时长)`), 前端基于 `last_start_time` 每秒本地计算.
 - 任务队列的录制队列显示实时文件大小, 累加当前录制的全部分片大小.
+- 修复停止服务时后台事件循环重复调用 `WaitGroup.Done()` 导致 `sync: negative WaitGroup counter` panic, 服务无法正常关闭并丢失中断前录制的问题.
