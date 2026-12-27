@@ -31,11 +31,11 @@
 ## 接口
 
 - `GET /api/health`: 返回 `{"status":"ok"}`.
-- `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的`convert_to_mp4`、`convert_failure_action` 与 `monitor_interval_seconds`.
+- `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的 `monitor_interval_seconds` 与自动清理覆盖项 `auto_delete_original_after_convert`、`auto_delete_converted_after_send`、`auto_delete_original_after_send`.
 - `POST /api/recordings/:id/retry`: 失败或未发送的发送历史任务重试上传.
 - `GET /api/task-queue`: 返回 `recording` / `convert` / `send` 三个队列, 每个包含 `active` (进行中)、`queued` (排队中) 与 `history` (已完成历史) 列表; 任务带有独立于内部自增 ID 的 6 位随机 `task_code` (小写字母与数字); 同时返回按 `task_code` 分组的 `associations` 关联任务列表供二级弹窗直接展示.
 - `GET /api/task-queue/:code`: 按 6 位随机 `task_code` 返回该录制任务及关联的转码/发送任务状态.
-- `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持 `convert_to_mp4`, `convert_failure_action` (`send_original`/`queue`), `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), `monitor_interval_seconds` (1-3600, 默认 30), `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path` 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态.
+- `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持全局转码设置 `convert_to_mp4`, `convert_failure_action` (`send_original`/`queue`), 全局队列设置 `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), 偏好设置 `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path`, 监听默认配置 `monitor_interval_seconds` (1-3600, 默认 30) 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态.
 - `GET /api/telegram/accounts`, `POST /api/telegram/accounts`, `PUT /api/telegram/accounts/:id`, `DELETE /api/telegram/accounts/:id`: Telegram 账号管理; 前端账号列表右侧操作区打开发送目标二级弹窗.
 - `POST /api/telegram/accounts/:id/login/start`, `POST /api/telegram/accounts/:id/login/code`, `POST /api/telegram/accounts/:id/login/password`: 用户账号登录流程.
 - `POST /api/telegram/accounts/:id/targets`, `DELETE /api/telegram/targets/:id`, `POST /api/telegram/targets/:id/test`: 账号下的发送目标管理与测试.
@@ -43,12 +43,12 @@
 ## 约定
 
 - 支持 bililive-go 的全部直播平台; 抖音平台依赖本机 `bililive-tools` 服务 (`127.0.0.1:18110`).
-- 开启 `convert_to_mp4` 后上传前使用 FFmpeg 将录制文件无损封装为 MP4 (`-c copy -movflags +faststart`); 自动检测本机 `ffmpeg`, 未检测到时需安装或在设置页填写 `ffmpeg_path`; 设置页基础配置中的队列管理控制最大录制/转码/发送并发 (0 不限制) 与定期清理已完成队列天数, 转码失败时按 `convert_failure_action` 发送原文件或留在转码队列等待重试.
-- 设置页基础配置中的自动清理以开关控制: 转码完成后自动删除原始文件, 发送完成后自动删除转码文件, 发送完成后自动删除原始文件; 开启第一项后第三项自动关闭并禁用, 后端同时拦截两项同时开启; 仅在对应阶段成功完成后按开关删除文件.
+- 开启 `convert_to_mp4` 后上传前使用 FFmpeg 将录制文件无损封装为 MP4 (`-c copy -movflags +faststart`); 自动检测本机 `ffmpeg`, 未检测到时需安装或在设置页填写 `ffmpeg_path`; 转码设置 (`convert_to_mp4`、`convert_failure_action`) 与队列管理 (最大录制/转码/发送并发, 0 不限制; 定期清理已完成队列天数) 位于设置页基础配置且为全局设置, 转码失败时按 `convert_failure_action` 发送原文件或留在转码队列等待重试.
+- 设置页监听默认配置中的自动清理以开关控制: 转码完成后自动删除原始文件, 发送完成后自动删除转码文件, 发送完成后自动删除原始文件; 开启第一项后第三项自动关闭并禁用, 后端同时拦截两项同时开启; 每个监听目标可在编辑弹窗中覆盖自动清理选项, 仅在对应阶段成功完成后按开关删除文件.
 - 设置页顶部"偏好"中的"显示偏好"支持设置发送目标的显示方式 (`name` 显示频道/群组名称, `id` 显示会话 ID), 应用于监听目标"发送到"选择器与 Telegram 账号发送目标列表.
 - 任务队列页面使用 shadcn Radix Tabs 分为录制队列、转码队列与发送队列, 每个队列按进行中、排队中、已完成历史排列; 内部录制/转码/发送任务使用自增整型 ID 并通过整型 `task_id` 关联录制根任务, 录制根任务额外生成唯一的 6 位随机编号 (小写字母与数字, 冲突自动重试) 存入 `queue_history.task_code` 供前端展示和查询, 点击任务卡片 (整行) 在二级弹窗查看该任务关联的其他队列任务状态; 录制中任务预生成并显示文件名; 队列状态使用与监听目标一致的圆点心跳样式 (绿/灰黑/红); 发送历史支持失败或未发送任务重试.
 - 队列清理只删除已结束且超过 `queue_cleanup_days` 天的任务记录, 不重置 `sqlite_sequence`; 清理录制任务时保留仍存在关联转码/发送任务的根任务.
-- 监听间隔默认 30 秒; 设置页的"监听默认配置" (转为 MP4、转码失败处理、监听间隔) 是监听目标的默认配置; 每个目标仅把与默认值不同的覆盖项存入数据库, 相同值不落库, 未覆盖的选项跟随当前默认值; 可在监听目标操作列的编辑弹窗中单独修改.
+- 监听间隔默认 30 秒; 设置页的"监听默认配置" (监听间隔、自动清理) 是监听目标的默认配置; 每个目标仅把与默认值不同的覆盖项存入数据库, 相同值不落库, 未覆盖的选项跟随当前默认值; 可在监听目标操作列的编辑弹窗中单独修改.
 - 复制代码保持来源说明, 上游更新时手动比对并替换所需改动, 不整体引入上游模块.
 - 数据库使用 SQLite, 运行数据默认在 `./data/`, 不提交.
 - 后端路由统一使用 `/api` 前缀; 前端请求统一使用 `/api` 路径.

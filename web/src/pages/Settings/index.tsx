@@ -1,3 +1,6 @@
+import AutoCleanupFields, {
+  type AutoCleanupValues,
+} from '@/components/AutoCleanupFields';
 import PageHeader from '@/components/PageHeader';
 import StatusText from '@/components/StatusText';
 import { Button } from '@/components/ui/button';
@@ -147,9 +150,9 @@ export default function SettingsPage() {
     setSaving('basic');
     try {
       const data = await api.updateSettings({
-        convert_to_mp4: settings?.convert_to_mp4 ?? false,
+        convert_to_mp4: Boolean(values.convert_to_mp4),
         convert_failure_action:
-          settings?.convert_failure_action ?? 'send_original',
+          values.convert_failure_action ?? 'send_original',
         max_recording_concurrency: normalizeNumber(
           Number(values.max_recording_concurrency),
           0,
@@ -169,20 +172,16 @@ export default function SettingsPage() {
         monitor_interval_seconds: settings?.monitor_interval_seconds ?? 30,
         send_target_display_mode: settings?.send_target_display_mode ?? 'name',
         ffmpeg_path: ffmpegMode === 'manual' ? (values.ffmpeg_path ?? '') : '',
-        auto_delete_original_after_convert: Boolean(
-          values.auto_delete_original_after_convert,
-        ),
-        auto_delete_converted_after_send: Boolean(
-          values.auto_delete_converted_after_send,
-        ),
-        auto_delete_original_after_send: Boolean(
-          values.auto_delete_original_after_convert,
-        )
-          ? false
-          : Boolean(values.auto_delete_original_after_send),
+        auto_delete_original_after_convert:
+          settings?.auto_delete_original_after_convert ?? false,
+        auto_delete_converted_after_send:
+          settings?.auto_delete_converted_after_send ?? false,
+        auto_delete_original_after_send:
+          settings?.auto_delete_original_after_send ?? false,
       });
       setSettings(data);
       setFfmpegMode(data.ffmpeg_path ? 'manual' : 'auto');
+      form.setValue('convert_to_mp4', data.convert_to_mp4);
       form.setValue('convert_failure_action', data.convert_failure_action);
       form.setValue(
         'max_recording_concurrency',
@@ -218,9 +217,9 @@ export default function SettingsPage() {
     setSaving('monitor');
     try {
       const data = await api.updateSettings({
-        convert_to_mp4: Boolean(values.convert_to_mp4),
+        convert_to_mp4: settings?.convert_to_mp4 ?? false,
         convert_failure_action:
-          values.convert_failure_action ?? 'send_original',
+          settings?.convert_failure_action ?? 'send_original',
         max_recording_concurrency: settings?.max_recording_concurrency ?? 0,
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
         max_send_concurrency: settings?.max_send_concurrency ?? 0,
@@ -231,12 +230,17 @@ export default function SettingsPage() {
         ),
         send_target_display_mode: settings?.send_target_display_mode ?? 'name',
         ffmpeg_path: settings?.ffmpeg_path ?? '',
-        auto_delete_original_after_convert:
-          settings?.auto_delete_original_after_convert ?? false,
-        auto_delete_converted_after_send:
-          settings?.auto_delete_converted_after_send ?? false,
-        auto_delete_original_after_send:
-          settings?.auto_delete_original_after_send ?? false,
+        auto_delete_original_after_convert: Boolean(
+          values.auto_delete_original_after_convert,
+        ),
+        auto_delete_converted_after_send: Boolean(
+          values.auto_delete_converted_after_send,
+        ),
+        auto_delete_original_after_send: Boolean(
+          values.auto_delete_original_after_convert,
+        )
+          ? false
+          : Boolean(values.auto_delete_original_after_send),
       });
       setSettings(data);
       form.setValue('convert_to_mp4', data.convert_to_mp4);
@@ -272,9 +276,17 @@ export default function SettingsPage() {
 
   const ffmpegAvailable = settings?.ffmpeg_status === 'available';
   const convertToMP4 = form.watch('convert_to_mp4');
-  const autoDeleteOriginalAfterConvert = form.watch(
-    'auto_delete_original_after_convert',
-  );
+  const autoCleanupValues: AutoCleanupValues = {
+    auto_delete_original_after_convert: form.watch(
+      'auto_delete_original_after_convert',
+    ),
+    auto_delete_converted_after_send: form.watch(
+      'auto_delete_converted_after_send',
+    ),
+    auto_delete_original_after_send: form.watch(
+      'auto_delete_original_after_send',
+    ),
+  };
 
   return (
     <div className="mx-auto w-full max-w-6xl">
@@ -443,6 +455,80 @@ export default function SettingsPage() {
                   </div>
                   <div className="rounded-lg border">
                     <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
+                      转码设置
+                    </div>
+                    <div
+                      className={cn('p-4', !ffmpegAvailable && 'opacity-60')}
+                    >
+                      <div className="flex items-center justify-between gap-4 px-1">
+                        <Label
+                          htmlFor="convert-to-mp4"
+                          className={cn(
+                            !ffmpegAvailable && 'text-muted-foreground',
+                          )}
+                        >
+                          转为 MP4 后再发送
+                        </Label>
+                        <Controller
+                          control={form.control}
+                          name="convert_to_mp4"
+                          render={({ field }) => (
+                            <Switch
+                              id="convert-to-mp4"
+                              checked={field.value}
+                              disabled={!ffmpegAvailable}
+                              onCheckedChange={field.onChange}
+                            />
+                          )}
+                        />
+                      </div>
+                      <div
+                        className={cn(
+                          'grid transition-all duration-200 ease-out',
+                          convertToMP4
+                            ? 'grid-rows-[1fr] opacity-100'
+                            : 'grid-rows-[0fr] opacity-0',
+                        )}
+                        aria-hidden={!convertToMP4}
+                        inert={!convertToMP4}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="flex flex-col gap-4 px-1 pt-4 pb-1">
+                            <div className="flex items-center justify-between gap-4">
+                              <Label htmlFor="convert-failure-action">
+                                转码失败处理
+                              </Label>
+                              <Controller
+                                control={form.control}
+                                name="convert_failure_action"
+                                render={({ field }) => (
+                                  <select
+                                    id="convert-failure-action"
+                                    value={field.value}
+                                    disabled={!ffmpegAvailable}
+                                    onChange={field.onChange}
+                                    className={selectClassName}
+                                  >
+                                    <option value="send_original">
+                                      发送原文件
+                                    </option>
+                                    <option value="queue">加入等待队列</option>
+                                  </select>
+                                )}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      {!ffmpegAvailable ? (
+                        <p className="mt-2 px-1 text-xs text-muted-foreground">
+                          此功能依赖 FFmpeg, 请先配置 FFmpeg
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border">
+                    <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
                       队列管理
                     </div>
                     <div className="p-4">
@@ -526,78 +612,6 @@ export default function SettingsPage() {
                       </div>
                     </div>
                   </div>
-                  <div className="rounded-lg border">
-                    <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
-                      自动清理
-                    </div>
-                    <div className="p-4">
-                      <div className="flex flex-col gap-4 px-1">
-                        <div className="flex items-center justify-between gap-4">
-                          <Label htmlFor="auto-delete-original-after-convert">
-                            转码完成后自动删除原始文件
-                          </Label>
-                          <Controller
-                            control={form.control}
-                            name="auto_delete_original_after_convert"
-                            render={({ field }) => (
-                              <Switch
-                                id="auto-delete-original-after-convert"
-                                checked={field.value}
-                                onCheckedChange={(checked) => {
-                                  field.onChange(checked);
-                                  if (checked) {
-                                    form.setValue(
-                                      'auto_delete_original_after_send',
-                                      false,
-                                    );
-                                  }
-                                }}
-                              />
-                            )}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between gap-4">
-                          <Label htmlFor="auto-delete-converted-after-send">
-                            发送完成后自动删除转码文件
-                          </Label>
-                          <Controller
-                            control={form.control}
-                            name="auto_delete_converted_after_send"
-                            render={({ field }) => (
-                              <Switch
-                                id="auto-delete-converted-after-send"
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                              />
-                            )}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between gap-4">
-                          <Label
-                            htmlFor="auto-delete-original-after-send"
-                            className={cn(
-                              autoDeleteOriginalAfterConvert &&
-                                'text-muted-foreground',
-                            )}
-                          >
-                            发送完成后自动删除原始文件
-                          </Label>
-                          <Controller
-                            control={form.control}
-                            name="auto_delete_original_after_send"
-                            render={({ field }) => (
-                              <Switch
-                                id="auto-delete-original-after-send"
-                                checked={field.value}
-                                disabled={autoDeleteOriginalAfterConvert}
-                                onCheckedChange={field.onChange}
-                              />
-                            )}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
                   <div className="flex justify-end">
                     <Button type="submit" disabled={saving !== null}>
                       {saving === 'basic' ? (
@@ -649,76 +663,28 @@ export default function SettingsPage() {
                   </div>
                   <div className="rounded-lg border">
                     <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
-                      转码设置
+                      自动清理
                     </div>
-                    <div
-                      className={cn('p-4', !ffmpegAvailable && 'opacity-60')}
-                    >
-                      <div className="flex items-center justify-between gap-4 px-1">
-                        <Label
-                          htmlFor="convert-to-mp4"
-                          className={cn(
-                            !ffmpegAvailable && 'text-muted-foreground',
-                          )}
-                        >
-                          转为 MP4 后再发送
-                        </Label>
-                        <Controller
-                          control={form.control}
-                          name="convert_to_mp4"
-                          render={({ field }) => (
-                            <Switch
-                              id="convert-to-mp4"
-                              checked={field.value}
-                              disabled={!ffmpegAvailable}
-                              onCheckedChange={field.onChange}
-                            />
-                          )}
-                        />
-                      </div>
-                      <div
-                        className={cn(
-                          'grid transition-all duration-200 ease-out',
-                          convertToMP4
-                            ? 'grid-rows-[1fr] opacity-100'
-                            : 'grid-rows-[0fr] opacity-0',
-                        )}
-                        aria-hidden={!convertToMP4}
-                        inert={!convertToMP4}
-                      >
-                        <div className="overflow-hidden">
-                          <div className="flex flex-col gap-4 px-1 pt-4 pb-1">
-                            <div className="flex items-center justify-between gap-4">
-                              <Label htmlFor="convert-failure-action">
-                                转码失败处理
-                              </Label>
-                              <Controller
-                                control={form.control}
-                                name="convert_failure_action"
-                                render={({ field }) => (
-                                  <select
-                                    id="convert-failure-action"
-                                    value={field.value}
-                                    disabled={!ffmpegAvailable}
-                                    onChange={field.onChange}
-                                    className={selectClassName}
-                                  >
-                                    <option value="send_original">
-                                      发送原文件
-                                    </option>
-                                    <option value="queue">加入等待队列</option>
-                                  </select>
-                                )}
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                      {!ffmpegAvailable ? (
-                        <p className="mt-2 px-1 text-xs text-muted-foreground">
-                          此功能依赖 FFmpeg, 请先配置 FFmpeg
-                        </p>
-                      ) : null}
+                    <div className="p-4">
+                      <AutoCleanupFields
+                        idPrefix="settings"
+                        className="px-1"
+                        values={autoCleanupValues}
+                        onChange={(next) => {
+                          form.setValue(
+                            'auto_delete_original_after_convert',
+                            next.auto_delete_original_after_convert,
+                          );
+                          form.setValue(
+                            'auto_delete_converted_after_send',
+                            next.auto_delete_converted_after_send,
+                          );
+                          form.setValue(
+                            'auto_delete_original_after_send',
+                            next.auto_delete_original_after_send,
+                          );
+                        }}
+                      />
                     </div>
                   </div>
                   <div className="flex justify-end">

@@ -4,9 +4,10 @@ export interface Target {
   enabled: boolean;
   telegram_account_id: number;
   telegram_target_id: number;
-  convert_to_mp4: boolean | null;
-  convert_failure_action: ConvertFailureAction | null;
   monitor_interval_seconds: number | null;
+  auto_delete_original_after_convert: boolean | null;
+  auto_delete_converted_after_send: boolean | null;
+  auto_delete_original_after_send: boolean | null;
   created_at: number;
   platform: string;
   host_name: string;
@@ -172,9 +173,10 @@ export const api = {
   updateTargetConfig: (
     id: number,
     payload: {
-      convert_to_mp4: boolean;
-      convert_failure_action: ConvertFailureAction;
       monitor_interval_seconds: number;
+      auto_delete_original_after_convert: boolean;
+      auto_delete_converted_after_send: boolean;
+      auto_delete_original_after_send: boolean;
     },
   ) =>
     request<Target>(`/api/targets/${id}/config`, {

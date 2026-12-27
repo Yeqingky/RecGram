@@ -527,14 +527,20 @@ func (s *Server) clearConvertBlocked(id int64) {
 }
 
 func applyTargetConfig(settings *store.Settings, config store.TargetConfig) {
-	if config.ConvertToMP4 != nil {
-		settings.ConvertToMP4 = *config.ConvertToMP4
-	}
-	if config.ConvertFailureAction != nil {
-		settings.ConvertFailureAction = *config.ConvertFailureAction
-	}
 	if config.MonitorIntervalSeconds != nil {
 		settings.MonitorIntervalSeconds = *config.MonitorIntervalSeconds
+	}
+	if config.AutoDeleteOriginalAfterConvert != nil {
+		settings.AutoDeleteOriginalAfterConvert = *config.AutoDeleteOriginalAfterConvert
+	}
+	if config.AutoDeleteConvertedAfterSend != nil {
+		settings.AutoDeleteConvertedAfterSend = *config.AutoDeleteConvertedAfterSend
+	}
+	if config.AutoDeleteOriginalAfterSend != nil {
+		settings.AutoDeleteOriginalAfterSend = *config.AutoDeleteOriginalAfterSend
+	}
+	if settings.AutoDeleteOriginalAfterConvert {
+		settings.AutoDeleteOriginalAfterSend = false
 	}
 }
 

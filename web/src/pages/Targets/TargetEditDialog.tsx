@@ -1,3 +1,6 @@
+import AutoCleanupFields, {
+  type AutoCleanupValues,
+} from '@/components/AutoCleanupFields';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -7,25 +10,20 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
-import {
-  api,
-  type ConvertFailureAction,
-  type Settings,
-  type Target,
-} from '@/services/api';
+import { api, type Settings, type Target } from '@/services/api';
 import { errorMessage } from '@/utils/format';
 import { Loader2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Controller, useForm } from 'react-hook-form';
+import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 
 interface TargetConfigFormValues {
-  convert_to_mp4: boolean;
-  convert_failure_action: ConvertFailureAction;
   monitor_interval_seconds: number;
+  auto_delete_original_after_convert: boolean;
+  auto_delete_converted_after_send: boolean;
+  auto_delete_original_after_send: boolean;
 }
 
 interface Props {
@@ -35,9 +33,6 @@ interface Props {
   onClose: () => void;
   onChanged: () => Promise<void> | void;
 }
-
-const selectClassName =
-  'flex h-8 w-40 rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30';
 
 export default function TargetEditDialog({
   open,
@@ -50,28 +45,47 @@ export default function TargetEditDialog({
   const [activeTab, setActiveTab] = useState('basic');
   const form = useForm<TargetConfigFormValues>({
     defaultValues: {
-      convert_to_mp4: false,
-      convert_failure_action: 'send_original',
       monitor_interval_seconds: 30,
+      auto_delete_original_after_convert: false,
+      auto_delete_converted_after_send: false,
+      auto_delete_original_after_send: false,
     },
   });
-  const convertToMP4 = form.watch('convert_to_mp4');
+  const autoCleanupValues: AutoCleanupValues = {
+    auto_delete_original_after_convert: form.watch(
+      'auto_delete_original_after_convert',
+    ),
+    auto_delete_converted_after_send: form.watch(
+      'auto_delete_converted_after_send',
+    ),
+    auto_delete_original_after_send: form.watch(
+      'auto_delete_original_after_send',
+    ),
+  };
 
   useEffect(() => {
     if (!open || !target) {
       return;
     }
+    const autoDeleteOriginalAfterConvert =
+      target.auto_delete_original_after_convert ??
+      defaults?.auto_delete_original_after_convert ??
+      false;
     form.reset({
-      convert_to_mp4:
-        target.convert_to_mp4 ?? defaults?.convert_to_mp4 ?? false,
-      convert_failure_action:
-        target.convert_failure_action ??
-        defaults?.convert_failure_action ??
-        'send_original',
       monitor_interval_seconds:
         target.monitor_interval_seconds ??
         defaults?.monitor_interval_seconds ??
         30,
+      auto_delete_original_after_convert: autoDeleteOriginalAfterConvert,
+      auto_delete_converted_after_send:
+        target.auto_delete_converted_after_send ??
+        defaults?.auto_delete_converted_after_send ??
+        false,
+      auto_delete_original_after_send: autoDeleteOriginalAfterConvert
+        ? false
+        : (target.auto_delete_original_after_send ??
+          defaults?.auto_delete_original_after_send ??
+          false),
     });
   }, [open, target, defaults, form]);
 
@@ -82,10 +96,18 @@ export default function TargetEditDialog({
     setSaving(true);
     try {
       await api.updateTargetConfig(target.id, {
-        convert_to_mp4: Boolean(values.convert_to_mp4),
-        convert_failure_action:
-          values.convert_failure_action ?? 'send_original',
         monitor_interval_seconds: Number(values.monitor_interval_seconds) || 30,
+        auto_delete_original_after_convert: Boolean(
+          values.auto_delete_original_after_convert,
+        ),
+        auto_delete_converted_after_send: Boolean(
+          values.auto_delete_converted_after_send,
+        ),
+        auto_delete_original_after_send: Boolean(
+          values.auto_delete_original_after_convert,
+        )
+          ? false
+          : Boolean(values.auto_delete_original_after_send),
       });
       toast.success('目标配置已保存');
       onClose();
@@ -118,7 +140,7 @@ export default function TargetEditDialog({
           >
             <TabsList>
               <TabsTrigger value="basic">基础配置</TabsTrigger>
-              <TabsTrigger value="transcode">转码设置</TabsTrigger>
+              <TabsTrigger value="cleanup">自动清理</TabsTrigger>
             </TabsList>
             <div>
               <TabsContent
@@ -157,74 +179,37 @@ export default function TargetEditDialog({
                 </div>
               </TabsContent>
               <TabsContent
-                value="transcode"
+                value="cleanup"
                 forceMount
                 className={cn(
                   'grid transition-all duration-300 ease-out',
-                  activeTab === 'transcode'
+                  activeTab === 'cleanup'
                     ? 'grid-rows-[1fr] opacity-100'
                     : 'grid-rows-[0fr] opacity-0',
                 )}
-                aria-hidden={activeTab !== 'transcode'}
-                inert={activeTab !== 'transcode'}
+                aria-hidden={activeTab !== 'cleanup'}
+                inert={activeTab !== 'cleanup'}
               >
                 <div className="overflow-hidden">
-                  <div className="flex flex-col pb-1">
-                    <div className="flex items-center justify-between gap-4 px-1">
-                      <Label htmlFor="target-convert-mp4">
-                        转为 MP4 后再发送
-                      </Label>
-                      <Controller
-                        control={form.control}
-                        name="convert_to_mp4"
-                        render={({ field }) => (
-                          <Switch
-                            id="target-convert-mp4"
-                            checked={field.value}
-                            onCheckedChange={field.onChange}
-                          />
-                        )}
-                      />
-                    </div>
-                    <div
-                      className={cn(
-                        'grid transition-all duration-200 ease-out',
-                        convertToMP4
-                          ? 'grid-rows-[1fr] opacity-100'
-                          : 'grid-rows-[0fr] opacity-0',
-                      )}
-                      aria-hidden={!convertToMP4}
-                      inert={!convertToMP4}
-                    >
-                      <div className="overflow-hidden">
-                        <div className="flex flex-col gap-4 px-1 pt-4 pb-1">
-                          <div className="flex items-center justify-between gap-4">
-                            <Label htmlFor="target-failure-action">
-                              转码失败处理
-                            </Label>
-                            <Controller
-                              control={form.control}
-                              name="convert_failure_action"
-                              render={({ field }) => (
-                                <select
-                                  id="target-failure-action"
-                                  value={field.value}
-                                  disabled={!convertToMP4}
-                                  onChange={field.onChange}
-                                  className={selectClassName}
-                                >
-                                  <option value="send_original">
-                                    发送原文件
-                                  </option>
-                                  <option value="queue">加入等待队列</option>
-                                </select>
-                              )}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  <AutoCleanupFields
+                    idPrefix="target"
+                    className="px-1 pb-1"
+                    values={autoCleanupValues}
+                    onChange={(next) => {
+                      form.setValue(
+                        'auto_delete_original_after_convert',
+                        next.auto_delete_original_after_convert,
+                      );
+                      form.setValue(
+                        'auto_delete_converted_after_send',
+                        next.auto_delete_converted_after_send,
+                      );
+                      form.setValue(
+                        'auto_delete_original_after_send',
+                        next.auto_delete_original_after_send,
+                      );
+                    }}
+                  />
                 </div>
               </TabsContent>
             </div>

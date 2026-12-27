@@ -17,9 +17,10 @@ import (
 
 // TargetConfig 表示监听目标相对默认配置的覆盖项, nil 表示使用默认值.
 type TargetConfig struct {
-	ConvertToMP4           *bool   `json:"convert_to_mp4"`
-	ConvertFailureAction   *string `json:"convert_failure_action"`
-	MonitorIntervalSeconds *int    `json:"monitor_interval_seconds"`
+	MonitorIntervalSeconds         *int  `json:"monitor_interval_seconds"`
+	AutoDeleteOriginalAfterConvert *bool `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   *bool `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    *bool `json:"auto_delete_original_after_send"`
 }
 
 // Target 表示数据库中的监听目标.
@@ -162,6 +163,9 @@ CREATE TABLE IF NOT EXISTS targets (
 	convert_failure_action TEXT NOT NULL DEFAULT '',
 	max_convert_concurrency INTEGER NOT NULL DEFAULT 0,
 	monitor_interval_seconds INTEGER NOT NULL DEFAULT 0,
+	auto_delete_original_after_convert INTEGER NOT NULL DEFAULT -1,
+	auto_delete_converted_after_send INTEGER NOT NULL DEFAULT -1,
+	auto_delete_original_after_send INTEGER NOT NULL DEFAULT -1,
 	created_at INTEGER NOT NULL
 );
 
@@ -250,6 +254,9 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"targets", "convert_failure_action", "TEXT NOT NULL DEFAULT ''"},
 		{"targets", "max_convert_concurrency", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "monitor_interval_seconds", "INTEGER NOT NULL DEFAULT 0"},
+		{"targets", "auto_delete_original_after_convert", "INTEGER NOT NULL DEFAULT -1"},
+		{"targets", "auto_delete_converted_after_send", "INTEGER NOT NULL DEFAULT -1"},
+		{"targets", "auto_delete_original_after_send", "INTEGER NOT NULL DEFAULT -1"},
 		{"recordings", "telegram_account_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"recordings", "telegram_target_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"recordings", "telegram_chat", "TEXT NOT NULL DEFAULT ''"},
@@ -281,15 +288,7 @@ func (s *Store) clearDefaultTargetOverrides() error {
 	if err != nil {
 		return err
 	}
-	convertValue := boolInt(settings.ConvertToMP4)
-	action := settings.ConvertFailureAction
-	if action != ConvertFailureQueue {
-		action = ConvertFailureSendOriginal
-	}
-	if _, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = -1 WHERE convert_to_mp4 = ?`, convertValue); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`UPDATE targets SET convert_failure_action = '' WHERE convert_failure_action = ?`, action); err != nil {
+	if _, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = -1, convert_failure_action = ''`); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`UPDATE targets SET max_convert_concurrency = 0`); err != nil {
@@ -297,6 +296,18 @@ func (s *Store) clearDefaultTargetOverrides() error {
 	}
 	if _, err := s.db.Exec(`UPDATE targets SET monitor_interval_seconds = 0 WHERE monitor_interval_seconds = ?`, settings.MonitorIntervalSeconds); err != nil {
 		return err
+	}
+	for _, item := range []struct {
+		column string
+		value  int
+	}{
+		{"auto_delete_original_after_convert", boolInt(settings.AutoDeleteOriginalAfterConvert)},
+		{"auto_delete_converted_after_send", boolInt(settings.AutoDeleteConvertedAfterSend)},
+		{"auto_delete_original_after_send", boolInt(settings.AutoDeleteOriginalAfterSend)},
+	} {
+		if _, err := s.db.Exec(fmt.Sprintf(`UPDATE targets SET %s = -1 WHERE %s = ?`, item.column, item.column), item.value); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -354,29 +365,33 @@ func (s *Store) ensureSessionSchema() error {
 	return err
 }
 
-const targetColumns = `id, url, enabled, telegram_account_id, telegram_target_id, convert_to_mp4, convert_failure_action, monitor_interval_seconds, created_at`
+const targetColumns = `id, url, enabled, telegram_account_id, telegram_target_id, monitor_interval_seconds, auto_delete_original_after_convert, auto_delete_converted_after_send, auto_delete_original_after_send, created_at`
 
 func scanTarget(scanner interface{ Scan(...any) error }) (Target, error) {
 	var target Target
-	var enabled, convertToMP4, monitorInterval int
-	var failureAction string
+	var enabled, monitorInterval int
+	var autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend int
 	err := scanner.Scan(&target.ID, &target.URL, &enabled, &target.TelegramAccountID, &target.TelegramTargetID,
-		&convertToMP4, &failureAction, &monitorInterval, &target.CreatedAt)
+		&monitorInterval, &autoDeleteOriginalAfterConvert, &autoDeleteConvertedAfterSend, &autoDeleteOriginalAfterSend, &target.CreatedAt)
 	if err != nil {
 		return Target{}, err
 	}
 	target.Enabled = enabled != 0
-	if convertToMP4 >= 0 {
-		value := convertToMP4 != 0
-		target.ConvertToMP4 = &value
-	}
-	if failureAction == ConvertFailureSendOriginal || failureAction == ConvertFailureQueue {
-		value := failureAction
-		target.ConvertFailureAction = &value
-	}
 	if monitorInterval > 0 {
 		value := monitorInterval
 		target.MonitorIntervalSeconds = &value
+	}
+	if autoDeleteOriginalAfterConvert >= 0 {
+		value := autoDeleteOriginalAfterConvert != 0
+		target.AutoDeleteOriginalAfterConvert = &value
+	}
+	if autoDeleteConvertedAfterSend >= 0 {
+		value := autoDeleteConvertedAfterSend != 0
+		target.AutoDeleteConvertedAfterSend = &value
+	}
+	if autoDeleteOriginalAfterSend >= 0 {
+		value := autoDeleteOriginalAfterSend != 0
+		target.AutoDeleteOriginalAfterSend = &value
 	}
 	return target, nil
 }
@@ -474,20 +489,26 @@ func (s *Store) SetTargetTelegram(id, accountID, targetID int64) (Target, error)
 
 // SetTargetConfig 更新监听目标的独立配置覆盖项, nil 表示使用默认值.
 func (s *Store) SetTargetConfig(id int64, config TargetConfig) (Target, error) {
-	convertValue := -1
-	if config.ConvertToMP4 != nil {
-		convertValue = boolInt(*config.ConvertToMP4)
-	}
-	failureAction := ""
-	if config.ConvertFailureAction != nil {
-		failureAction = *config.ConvertFailureAction
-	}
 	monitorInterval := 0
 	if config.MonitorIntervalSeconds != nil {
 		monitorInterval = *config.MonitorIntervalSeconds
 	}
-	res, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = ?, convert_failure_action = ?, max_convert_concurrency = 0, monitor_interval_seconds = ? WHERE id = ?`,
-		convertValue, failureAction, monitorInterval, id)
+	autoDeleteOriginalAfterConvert := -1
+	if config.AutoDeleteOriginalAfterConvert != nil {
+		autoDeleteOriginalAfterConvert = boolInt(*config.AutoDeleteOriginalAfterConvert)
+	}
+	autoDeleteConvertedAfterSend := -1
+	if config.AutoDeleteConvertedAfterSend != nil {
+		autoDeleteConvertedAfterSend = boolInt(*config.AutoDeleteConvertedAfterSend)
+	}
+	autoDeleteOriginalAfterSend := -1
+	if config.AutoDeleteOriginalAfterSend != nil {
+		autoDeleteOriginalAfterSend = boolInt(*config.AutoDeleteOriginalAfterSend)
+	}
+	res, err := s.db.Exec(`UPDATE targets SET convert_to_mp4 = -1, convert_failure_action = '', max_convert_concurrency = 0, monitor_interval_seconds = ?,
+		auto_delete_original_after_convert = ?, auto_delete_converted_after_send = ?, auto_delete_original_after_send = ? WHERE id = ?`,
+		monitorInterval,
+		autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend, id)
 	if err != nil {
 		return Target{}, err
 	}

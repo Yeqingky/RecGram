@@ -22,26 +22,27 @@ import (
 const passwordKey = "password"
 
 type targetDTO struct {
-	ID                     int64   `json:"id"`
-	URL                    string  `json:"url"`
-	Enabled                bool    `json:"enabled"`
-	TelegramAccountID      int64   `json:"telegram_account_id"`
-	TelegramTargetID       int64   `json:"telegram_target_id"`
-	ConvertToMP4           *bool   `json:"convert_to_mp4"`
-	ConvertFailureAction   *string `json:"convert_failure_action"`
-	MonitorIntervalSeconds *int    `json:"monitor_interval_seconds"`
-	CreatedAt              int64   `json:"created_at"`
-	Platform               string  `json:"platform"`
-	HostName               string  `json:"host_name"`
-	RoomName               string  `json:"room_name"`
-	Live                   bool    `json:"live"`
-	Listening              bool    `json:"listening"`
-	Recording              bool    `json:"recording"`
-	RecordingPreparing     bool    `json:"recording_preparing"`
-	Initializing           bool    `json:"initializing"`
-	LastError              string  `json:"last_error,omitempty"`
-	LastStartTime          int64   `json:"last_start_time,omitempty"`
-	LiveID                 string  `json:"live_id,omitempty"`
+	ID                             int64  `json:"id"`
+	URL                            string `json:"url"`
+	Enabled                        bool   `json:"enabled"`
+	TelegramAccountID              int64  `json:"telegram_account_id"`
+	TelegramTargetID               int64  `json:"telegram_target_id"`
+	MonitorIntervalSeconds         *int   `json:"monitor_interval_seconds"`
+	AutoDeleteOriginalAfterConvert *bool  `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   *bool  `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    *bool  `json:"auto_delete_original_after_send"`
+	CreatedAt                      int64  `json:"created_at"`
+	Platform                       string `json:"platform"`
+	HostName                       string `json:"host_name"`
+	RoomName                       string `json:"room_name"`
+	Live                           bool   `json:"live"`
+	Listening                      bool   `json:"listening"`
+	Recording                      bool   `json:"recording"`
+	RecordingPreparing             bool   `json:"recording_preparing"`
+	Initializing                   bool   `json:"initializing"`
+	LastError                      string `json:"last_error,omitempty"`
+	LastStartTime                  int64  `json:"last_start_time,omitempty"`
+	LiveID                         string `json:"live_id,omitempty"`
 }
 
 type telegramTargetDTO struct {
@@ -292,21 +293,21 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 		return
 	}
 	var req struct {
-		ConvertToMP4           bool   `json:"convert_to_mp4"`
-		ConvertFailureAction   string `json:"convert_failure_action"`
-		MonitorIntervalSeconds int    `json:"monitor_interval_seconds"`
+		MonitorIntervalSeconds         int  `json:"monitor_interval_seconds"`
+		AutoDeleteOriginalAfterConvert bool `json:"auto_delete_original_after_convert"`
+		AutoDeleteConvertedAfterSend   bool `json:"auto_delete_converted_after_send"`
+		AutoDeleteOriginalAfterSend    bool `json:"auto_delete_original_after_send"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
 		return
 	}
-	action := strings.TrimSpace(req.ConvertFailureAction)
-	if action != store.ConvertFailureSendOriginal && action != store.ConvertFailureQueue {
-		writeError(c, http.StatusBadRequest, errors.New("转码失败处理设置无效"))
-		return
-	}
 	if req.MonitorIntervalSeconds < 1 || req.MonitorIntervalSeconds > 3600 {
 		writeError(c, http.StatusBadRequest, errors.New("监听间隔需在 1-3600 秒之间"))
+		return
+	}
+	if req.AutoDeleteOriginalAfterConvert && req.AutoDeleteOriginalAfterSend {
+		writeError(c, http.StatusBadRequest, errors.New("已开启转码完成后自动删除原始文件, 不能同时开启发送完成后自动删除原始文件"))
 		return
 	}
 	settings, err := s.st.GetSettings()
@@ -315,17 +316,21 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 		return
 	}
 	var config store.TargetConfig
-	if req.ConvertToMP4 != settings.ConvertToMP4 {
-		value := req.ConvertToMP4
-		config.ConvertToMP4 = &value
-	}
-	if action != settings.ConvertFailureAction {
-		value := action
-		config.ConvertFailureAction = &value
-	}
 	if req.MonitorIntervalSeconds != settings.MonitorIntervalSeconds {
 		value := req.MonitorIntervalSeconds
 		config.MonitorIntervalSeconds = &value
+	}
+	if req.AutoDeleteOriginalAfterConvert != settings.AutoDeleteOriginalAfterConvert {
+		value := req.AutoDeleteOriginalAfterConvert
+		config.AutoDeleteOriginalAfterConvert = &value
+	}
+	if req.AutoDeleteConvertedAfterSend != settings.AutoDeleteConvertedAfterSend {
+		value := req.AutoDeleteConvertedAfterSend
+		config.AutoDeleteConvertedAfterSend = &value
+	}
+	if req.AutoDeleteOriginalAfterSend != settings.AutoDeleteOriginalAfterSend {
+		value := req.AutoDeleteOriginalAfterSend
+		config.AutoDeleteOriginalAfterSend = &value
 	}
 	target, err := s.st.SetTargetConfig(id, config)
 	if err != nil {
@@ -1150,15 +1155,16 @@ func (s *Server) testTelegramTarget(c *gin.Context) {
 
 func targetToDTO(target store.Target, status recorder.RoomStatus, ok bool) targetDTO {
 	dto := targetDTO{
-		ID:                     target.ID,
-		URL:                    target.URL,
-		Enabled:                target.Enabled,
-		TelegramAccountID:      target.TelegramAccountID,
-		TelegramTargetID:       target.TelegramTargetID,
-		ConvertToMP4:           target.ConvertToMP4,
-		ConvertFailureAction:   target.ConvertFailureAction,
-		MonitorIntervalSeconds: target.MonitorIntervalSeconds,
-		CreatedAt:              target.CreatedAt,
+		ID:                             target.ID,
+		URL:                            target.URL,
+		Enabled:                        target.Enabled,
+		TelegramAccountID:              target.TelegramAccountID,
+		TelegramTargetID:               target.TelegramTargetID,
+		MonitorIntervalSeconds:         target.MonitorIntervalSeconds,
+		AutoDeleteOriginalAfterConvert: target.AutoDeleteOriginalAfterConvert,
+		AutoDeleteConvertedAfterSend:   target.AutoDeleteConvertedAfterSend,
+		AutoDeleteOriginalAfterSend:    target.AutoDeleteOriginalAfterSend,
+		CreatedAt:                      target.CreatedAt,
 	}
 	if !ok {
 		dto.RoomName = target.URL
