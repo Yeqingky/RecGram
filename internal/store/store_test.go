@@ -171,6 +171,91 @@ func TestSettingsSingleFileSize(t *testing.T) {
 	}
 }
 
+func TestTelegramAccountStatusPersistence(t *testing.T) {
+	st := openTestStore(t)
+	acc, err := st.AddTelegramAccount(TelegramAccount{
+		Name:    "测试账号",
+		Mode:    "user",
+		APIID:   12345,
+		APIHash: "hash",
+		Phone:   "+8613800000000",
+	})
+	if err != nil {
+		t.Fatalf("新增 Telegram 账号失败: %v", err)
+	}
+	if acc.Authorized || acc.Account != "" || acc.UserID != 0 || acc.Premium {
+		t.Fatalf("新账号状态应为空: %+v", acc)
+	}
+	if err := st.UpdateTelegramAccountStatus(acc.ID, true, "@tester", 42, true); err != nil {
+		t.Fatalf("更新账号状态失败: %v", err)
+	}
+	got, err := st.GetTelegramAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("读取账号失败: %v", err)
+	}
+	if !got.Authorized || got.Account != "@tester" || got.UserID != 42 || !got.Premium {
+		t.Fatalf("持久化的账号状态错误: %+v", got)
+	}
+	updated, err := st.UpdateTelegramAccount(TelegramAccount{
+		ID:      acc.ID,
+		Name:    "改名",
+		Mode:    "user",
+		APIID:   12345,
+		APIHash: "hash",
+		Phone:   "+8613800000000",
+	})
+	if err != nil {
+		t.Fatalf("更新账号失败: %v", err)
+	}
+	if !updated.Authorized || updated.Account != "@tester" || updated.UserID != 42 || !updated.Premium {
+		t.Fatalf("编辑账号不应清空状态: %+v", updated)
+	}
+	accounts, err := st.ListTelegramAccounts()
+	if err != nil || len(accounts) != 1 {
+		t.Fatalf("读取账号列表失败: len=%d err=%v", len(accounts), err)
+	}
+	if !accounts[0].Authorized || accounts[0].Account != "@tester" || accounts[0].UserID != 42 || !accounts[0].Premium {
+		t.Fatalf("账号列表状态错误: %+v", accounts[0])
+	}
+}
+
+func TestTelegramAccountStatusMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("打开旧数据库失败: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE telegram_accounts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL DEFAULT 'bot',
+		api_id INTEGER NOT NULL DEFAULT 0,
+		api_hash TEXT NOT NULL DEFAULT '',
+		bot_token TEXT NOT NULL DEFAULT '',
+		phone TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	INSERT INTO telegram_accounts (name, mode, api_id, api_hash, created_at, updated_at)
+	VALUES ('旧账号', 'bot', 1, 'hash', 1, 1);`); err != nil {
+		_ = db.Close()
+		t.Fatalf("创建旧表失败: %v", err)
+	}
+	_ = db.Close()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("迁移旧数据库失败: %v", err)
+	}
+	defer st.Close()
+	acc, err := st.GetTelegramAccount(1)
+	if err != nil {
+		t.Fatalf("读取迁移后的账号失败: %v", err)
+	}
+	if acc.Authorized || acc.Account != "" || acc.UserID != 0 || acc.Premium {
+		t.Fatalf("迁移后的状态字段应为空: %+v", acc)
+	}
+}
+
 func TestRetryRecordingFallsBackToLatestSendTask(t *testing.T) {
 	st := openTestStore(t)
 	recID := insertRetryTestRecording(t, st, "/tmp/retry-b.flv")

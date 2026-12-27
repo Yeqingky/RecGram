@@ -210,6 +210,10 @@ export const api = {
     }),
   listTelegramAccounts: () =>
     request<TelegramAccount[]>('/api/telegram/accounts'),
+  refreshTelegramAccount: (id: number) =>
+    request<TelegramStatus>(`/api/telegram/accounts/${id}/refresh`, {
+      method: 'POST',
+    }),
   addTelegramAccount: (payload: TelegramAccountPayload) =>
     request<TelegramAccount>('/api/telegram/accounts', {
       method: 'POST',

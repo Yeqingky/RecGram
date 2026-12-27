@@ -12,7 +12,7 @@ import {
 import { api, type Settings, type TelegramAccount } from '@/services/api';
 import { errorMessage } from '@/utils/format';
 import { telegramAccountLabel, telegramModeLabel } from '@/utils/telegram';
-import { Pencil, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
+import { Loader2, Pencil, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import TelegramAccountDialog from './AccountDialog';
@@ -25,6 +25,7 @@ export default function TelegramPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<TelegramAccount | null>(null);
   const [targetAccountId, setTargetAccountId] = useState<number | null>(null);
+  const [refreshingId, setRefreshingId] = useState<number | null>(null);
   const targetAccount =
     targetAccountId === null
       ? null
@@ -84,6 +85,18 @@ export default function TelegramPage() {
     }
   };
 
+  const handleRefreshAccount = async (account: TelegramAccount) => {
+    setRefreshingId(account.id);
+    try {
+      await api.refreshTelegramAccount(account.id);
+      await refresh();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
   const columns: DataTableColumn<TelegramAccount>[] = [
     {
       key: 'name',
@@ -136,63 +149,86 @@ export default function TelegramPage() {
     {
       key: 'actions',
       title: '操作',
-      className: 'w-[120px]',
-      render: (account) => (
-        <div className="flex items-center gap-1">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => setTargetAccountId(account.id)}
-                  aria-label="发送目标"
-                >
-                  <Settings2 />
-                </Button>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>发送目标</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => openEditModal(account)}
-                  aria-label="编辑账号"
-                >
-                  <Pencil />
-                </Button>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>编辑账号</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex">
-                <ConfirmDialog
-                  title="删除 Telegram 账号"
-                  description="删除会同时删除其发送目标并清除监听目标关联."
-                  confirmLabel="删除"
-                  onConfirm={() => handleDeleteAccount(account)}
-                >
+      className: 'w-[160px]',
+      render: (account) => {
+        const refreshing = refreshingId === account.id;
+        return (
+          <div className="flex items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    aria-label="删除账号"
+                    disabled={refreshing}
+                    onClick={() => handleRefreshAccount(account)}
+                    aria-label="刷新状态"
                   >
-                    <Trash2 />
+                    {refreshing ? (
+                      <Loader2 className="animate-spin" />
+                    ) : (
+                      <RefreshCw />
+                    )}
                   </Button>
-                </ConfirmDialog>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>删除账号</TooltipContent>
-          </Tooltip>
-        </div>
-      ),
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>刷新状态</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => setTargetAccountId(account.id)}
+                    aria-label="发送目标"
+                  >
+                    <Settings2 />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>发送目标</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => openEditModal(account)}
+                    aria-label="编辑账号"
+                  >
+                    <Pencil />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>编辑账号</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <ConfirmDialog
+                    title="删除 Telegram 账号"
+                    description="删除会同时删除其发送目标并清除监听目标关联."
+                    confirmLabel="删除"
+                    onConfirm={() => handleDeleteAccount(account)}
+                  >
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      aria-label="删除账号"
+                    >
+                      <Trash2 />
+                    </Button>
+                  </ConfirmDialog>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>删除账号</TooltipContent>
+            </Tooltip>
+          </div>
+        );
+      },
     },
   ];
 

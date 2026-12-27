@@ -146,6 +146,7 @@ func (s *Server) setupRouter() {
 	api.POST("/telegram/accounts", s.addTelegramAccount)
 	api.PUT("/telegram/accounts/:id", s.updateTelegramAccount)
 	api.DELETE("/telegram/accounts/:id", s.deleteTelegramAccount)
+	api.POST("/telegram/accounts/:id/refresh", s.refreshTelegramAccount)
 	api.POST("/telegram/accounts/:id/login/start", s.startTelegramLogin)
 	api.POST("/telegram/accounts/:id/login/code", s.submitTelegramCode)
 	api.POST("/telegram/accounts/:id/login/"+passwordKey, s.submitTelegramPassword)
@@ -817,12 +818,12 @@ func (s *Server) listTelegramAccounts(c *gin.Context) {
 	}
 	result := make([]telegramAccountDTO, 0, len(accounts))
 	for _, account := range accounts {
-		result = append(result, s.accountToDTO(c, account, grouped[account.ID]))
+		result = append(result, s.accountToDTO(account, grouped[account.ID]))
 	}
 	c.JSON(http.StatusOK, result)
 }
 
-func (s *Server) accountToDTO(c *gin.Context, account store.TelegramAccount, targets []telegramTargetDTO) telegramAccountDTO {
+func (s *Server) accountToDTO(account store.TelegramAccount, targets []telegramTargetDTO) telegramAccountDTO {
 	if targets == nil {
 		targets = make([]telegramTargetDTO, 0)
 	}
@@ -837,7 +838,7 @@ func (s *Server) accountToDTO(c *gin.Context, account store.TelegramAccount, tar
 		CreatedAt:   account.CreatedAt,
 		UpdatedAt:   account.UpdatedAt,
 		Targets:     targets,
-		Status:      s.tg.Status(c.Request.Context(), account.ID),
+		Status:      telegram.StatusFromAccount(account),
 	}
 }
 
@@ -894,7 +895,7 @@ func (s *Server) addTelegramAccount(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusCreated, s.accountToDTO(c, account, nil))
+	c.JSON(http.StatusCreated, s.accountToDTO(account, nil))
 }
 
 func (s *Server) updateTelegramAccount(c *gin.Context) {
@@ -984,7 +985,7 @@ func (s *Server) updateTelegramAccount(c *gin.Context) {
 			})
 		}
 	}
-	c.JSON(http.StatusOK, s.accountToDTO(c, updated, grouped))
+	c.JSON(http.StatusOK, s.accountToDTO(updated, grouped))
 }
 
 func (s *Server) deleteTelegramAccount(c *gin.Context) {
@@ -1003,6 +1004,27 @@ func (s *Server) deleteTelegramAccount(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) refreshTelegramAccount(c *gin.Context) {
+	accountID, ok := accountIDParam(c)
+	if !ok {
+		return
+	}
+	if _, err := s.st.GetTelegramAccount(accountID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("Telegram 账号不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	status, err := s.tg.RefreshStatus(c.Request.Context(), accountID)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	c.JSON(http.StatusOK, status)
 }
 
 func (s *Server) startTelegramLogin(c *gin.Context) {

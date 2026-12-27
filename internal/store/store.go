@@ -93,15 +93,19 @@ type QueueHistory struct {
 
 // TelegramAccount 表示一个 Telegram 机器人或用户账号.
 type TelegramAccount struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Mode      string `json:"mode"`
-	APIID     int    `json:"api_id"`
-	APIHash   string `json:"api_hash"`
-	BotToken  string `json:"bot_token"`
-	Phone     string `json:"phone"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Mode       string `json:"mode"`
+	APIID      int    `json:"api_id"`
+	APIHash    string `json:"api_hash"`
+	BotToken   string `json:"bot_token"`
+	Phone      string `json:"phone"`
+	Authorized bool   `json:"authorized"`
+	Account    string `json:"account"`
+	UserID     int64  `json:"user_id"`
+	Premium    bool   `json:"premium"`
+	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at"`
 }
 
 // TelegramTarget 表示一个 Telegram 发送目标会话.
@@ -269,6 +273,10 @@ CREATE TABLE IF NOT EXISTS telegram_accounts (
 	api_hash TEXT NOT NULL DEFAULT '',
 	bot_token TEXT NOT NULL DEFAULT '',
 	phone TEXT NOT NULL DEFAULT '',
+	authorized INTEGER NOT NULL DEFAULT 0,
+	account TEXT NOT NULL DEFAULT '',
+	user_id INTEGER NOT NULL DEFAULT 0,
+	premium INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -314,6 +322,10 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"queue_history", "task_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"queue_history", "task_code", "TEXT NOT NULL DEFAULT ''"},
 		{"telegram_targets", "title", "TEXT NOT NULL DEFAULT ''"},
+		{"telegram_accounts", "authorized", "INTEGER NOT NULL DEFAULT 0"},
+		{"telegram_accounts", "account", "TEXT NOT NULL DEFAULT ''"},
+		{"telegram_accounts", "user_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"telegram_accounts", "premium", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn(col.table, col.name, col.definition); err != nil {
 			return err
@@ -1182,17 +1194,34 @@ func (s *Store) CleanupQueueHistory(days int, now time.Time) error {
 	return tx.Commit()
 }
 
+const telegramAccountColumns = `id, name, mode, api_id, api_hash, bot_token, phone, authorized, account, user_id, premium, created_at, updated_at`
+
+func scanTelegramAccount(scanner interface{ Scan(...any) error }) (TelegramAccount, error) {
+	var acc TelegramAccount
+	var authorized, premium int
+	err := scanner.Scan(
+		&acc.ID, &acc.Name, &acc.Mode, &acc.APIID, &acc.APIHash, &acc.BotToken, &acc.Phone,
+		&authorized, &acc.Account, &acc.UserID, &premium, &acc.CreatedAt, &acc.UpdatedAt,
+	)
+	if err != nil {
+		return TelegramAccount{}, err
+	}
+	acc.Authorized = authorized != 0
+	acc.Premium = premium != 0
+	return acc, nil
+}
+
 // ListTelegramAccounts 返回全部 Telegram 账号.
 func (s *Store) ListTelegramAccounts() ([]TelegramAccount, error) {
-	rows, err := s.db.Query(`SELECT id, name, mode, api_id, api_hash, bot_token, phone, created_at, updated_at FROM telegram_accounts ORDER BY id ASC`)
+	rows, err := s.db.Query(`SELECT ` + telegramAccountColumns + ` FROM telegram_accounts ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	accounts := make([]TelegramAccount, 0)
 	for rows.Next() {
-		var acc TelegramAccount
-		if err := rows.Scan(&acc.ID, &acc.Name, &acc.Mode, &acc.APIID, &acc.APIHash, &acc.BotToken, &acc.Phone, &acc.CreatedAt, &acc.UpdatedAt); err != nil {
+		acc, err := scanTelegramAccount(rows)
+		if err != nil {
 			return nil, err
 		}
 		accounts = append(accounts, acc)
@@ -1202,10 +1231,7 @@ func (s *Store) ListTelegramAccounts() ([]TelegramAccount, error) {
 
 // GetTelegramAccount 按 ID 查询 Telegram 账号.
 func (s *Store) GetTelegramAccount(id int64) (TelegramAccount, error) {
-	var acc TelegramAccount
-	err := s.db.QueryRow(`SELECT id, name, mode, api_id, api_hash, bot_token, phone, created_at, updated_at FROM telegram_accounts WHERE id = ?`, id).
-		Scan(&acc.ID, &acc.Name, &acc.Mode, &acc.APIID, &acc.APIHash, &acc.BotToken, &acc.Phone, &acc.CreatedAt, &acc.UpdatedAt)
-	return acc, err
+	return scanTelegramAccount(s.db.QueryRow(`SELECT `+telegramAccountColumns+` FROM telegram_accounts WHERE id = ?`, id))
 }
 
 // AddTelegramAccount 新增 Telegram 账号.
@@ -1243,6 +1269,13 @@ func (s *Store) UpdateTelegramAccount(acc TelegramAccount) (TelegramAccount, err
 		return TelegramAccount{}, sql.ErrNoRows
 	}
 	return s.GetTelegramAccount(acc.ID)
+}
+
+// UpdateTelegramAccountStatus 更新 Telegram 账号持久化的登录状态.
+func (s *Store) UpdateTelegramAccountStatus(id int64, authorized bool, account string, userID int64, premium bool) error {
+	_, err := s.db.Exec(`UPDATE telegram_accounts SET authorized = ?, account = ?, user_id = ?, premium = ? WHERE id = ?`,
+		boolInt(authorized), account, userID, boolInt(premium), id)
+	return err
 }
 
 // DeleteTelegramAccount 删除 Telegram 账号及其发送目标和会话.

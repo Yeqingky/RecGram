@@ -588,7 +588,7 @@ func (s *Server) convertLoop() {
 					}
 					continue
 				}
-				if !s.tg.Status(s.ctx, candidate.TelegramAccountID).Authorized {
+				if !s.tg.Status(candidate.TelegramAccountID).Authorized {
 					continue
 				}
 				if until, blocked := s.convertBlockedUntil(candidate.ID); blocked && now.Before(until) {
@@ -698,7 +698,7 @@ func (s *Server) convertRecording(rec store.Recording, settings store.Settings) 
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return originalOutputs(files), false, fmt.Errorf("创建 MP4 目录失败: %w", err)
 	}
-	premium := s.tg.Status(s.ctx, rec.TelegramAccountID).Premium
+	premium := s.tg.Status(rec.TelegramAccountID).Premium
 	mergeEnabled := premium && settings.Premium4GBUpload
 	mergeLimit := settings.SingleFileSizeLimitForAccountBytes(premium)
 	outputs := make([]store.RecordingOutput, 0, len(files))
@@ -802,7 +802,7 @@ func (s *Server) sendLoop() {
 				_ = s.st.UpdateQueueTask(taskRowID, "failed", msg, time.Now().Unix())
 				continue
 			}
-			status := s.tg.Status(s.ctx, rec.TelegramAccountID)
+			status := s.tg.Status(rec.TelegramAccountID)
 			if !status.Authorized {
 				break
 			}

@@ -102,8 +102,9 @@ type worker struct {
 	storage *sessionStorage
 	cmds    chan command
 
-	cfgMu   sync.RWMutex
-	account store.TelegramAccount
+	cfgMu    sync.RWMutex
+	account  store.TelegramAccount
+	onStatus func(accountID int64, authorized bool, account string, userID int64, premium bool)
 
 	errMu     sync.RWMutex
 	lastError string
@@ -111,15 +112,16 @@ type worker struct {
 	loginSession *auth.Session
 }
 
-func newWorker(parent context.Context, account store.TelegramAccount, st *store.Store) *worker {
+func newWorker(parent context.Context, account store.TelegramAccount, st *store.Store, onStatus func(accountID int64, authorized bool, account string, userID int64, premium bool)) *worker {
 	ctx, cancel := context.WithCancel(parent)
 	w := &worker{
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		storage: &sessionStorage{store: st, accountID: account.ID, fingerprint: accountFingerprint(account)},
-		cmds:    make(chan command, 16),
-		account: account,
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		storage:  &sessionStorage{store: st, accountID: account.ID, fingerprint: accountFingerprint(account)},
+		cmds:     make(chan command, 16),
+		account:  account,
+		onStatus: onStatus,
 	}
 	go w.run()
 	return w
@@ -147,6 +149,23 @@ func (w *worker) getError() string {
 	w.errMu.RLock()
 	defer w.errMu.RUnlock()
 	return w.lastError
+}
+
+func (w *worker) updateStatus(authorized bool, user *tg.User) {
+	accountName := ""
+	var userID int64
+	premium := false
+	if authorized && user != nil {
+		accountName = userDisplayName(user)
+		userID = user.ID
+		premium = user.Premium
+	}
+	if err := w.storage.store.UpdateTelegramAccountStatus(w.storage.accountID, authorized, accountName, userID, premium); err != nil {
+		return
+	}
+	if w.onStatus != nil {
+		w.onStatus(w.storage.accountID, authorized, accountName, userID, premium)
+	}
 }
 
 func (w *worker) do(ctx context.Context, fn func(context.Context, *telegram.Client, *worker) (any, error)) (any, error) {
@@ -189,13 +208,13 @@ func (w *worker) run() {
 		})
 		err := client.Run(w.ctx, func(ctx context.Context) error {
 			w.loginSession = nil
-			if w.config().Mode == "bot" {
-				if _, err := w.ensureAuthorized(ctx, client, true); err != nil {
-					w.setError(err.Error())
-				} else {
-					w.setError("")
-				}
+			syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			if _, err := w.ensureAuthorized(syncCtx, client, true); err != nil {
+				w.setError(err.Error())
+			} else {
+				w.setError("")
 			}
+			cancel()
 			for {
 				select {
 				case <-ctx.Done():
@@ -233,10 +252,12 @@ func (w *worker) ensureAuthorized(ctx context.Context, client *telegram.Client, 
 	}
 	account := w.config()
 	if status.Authorized {
+		w.updateStatus(true, status.User)
 		return status, nil
 	}
 	if allowBotLogin && account.Mode == "bot" && account.BotToken != "" {
 		if _, err := client.Auth().Bot(ctx, account.BotToken); err != nil {
+			w.updateStatus(false, nil)
 			return nil, err
 		}
 		status, err = client.Auth().Status(ctx)
@@ -244,9 +265,11 @@ func (w *worker) ensureAuthorized(ctx context.Context, client *telegram.Client, 
 			return nil, err
 		}
 		if status.Authorized {
+			w.updateStatus(true, status.User)
 			return status, nil
 		}
 	}
+	w.updateStatus(false, nil)
 	return nil, ErrNotAuthorized
 }
 
@@ -621,11 +644,23 @@ func (s *Service) Configure(account store.TelegramAccount) error {
 	if !valid {
 		return nil
 	}
-	w := newWorker(s.ctx, account, s.st)
+	w := newWorker(s.ctx, account, s.st, s.updateAccountStatus)
 	s.mu.Lock()
 	s.workers[account.ID] = w
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Service) updateAccountStatus(accountID int64, authorized bool, accountName string, userID int64, premium bool) {
+	s.mu.Lock()
+	if account, ok := s.accounts[accountID]; ok {
+		account.Authorized = authorized
+		account.Account = accountName
+		account.UserID = userID
+		account.Premium = premium
+		s.accounts[accountID] = account
+	}
+	s.mu.Unlock()
 }
 
 // RemoveAccount 停止并移除一个 Telegram 账号运行实例.
@@ -642,54 +677,56 @@ func (s *Service) RemoveAccount(accountID int64) {
 	}
 }
 
-// Status 查询指定账号状态.
-func (s *Service) Status(ctx context.Context, accountID int64) Status {
-	s.mu.RLock()
-	account, hadAccount := s.accounts[accountID]
-	w := s.workers[accountID]
-	s.mu.RUnlock()
-	status := Status{Mode: account.Mode, Configured: hadAccount && accountValid(account)}
-	if !hadAccount {
-		status.Error = ErrAccountNotFound.Error()
+// StatusFromAccount 根据持久化的账号信息构造状态.
+func StatusFromAccount(account store.TelegramAccount) Status {
+	status := Status{Mode: account.Mode, Configured: accountValid(account)}
+	if !status.Configured {
+		status.Error = ErrNotConfigured.Error()
 		return status
 	}
+	status.Authorized = account.Authorized
+	status.Account = account.Account
+	status.UserID = account.UserID
+	status.Premium = account.Premium
+	return status
+}
+
+// Status 返回指定账号的持久化状态.
+func (s *Service) Status(accountID int64) Status {
+	s.mu.RLock()
+	account, hadAccount := s.accounts[accountID]
+	s.mu.RUnlock()
+	if !hadAccount {
+		return Status{Error: ErrAccountNotFound.Error()}
+	}
+	return StatusFromAccount(account)
+}
+
+// RefreshStatus 主动从 Telegram 刷新账号状态并持久化.
+func (s *Service) RefreshStatus(ctx context.Context, accountID int64) (Status, error) {
+	w := s.getWorker(accountID)
 	if w == nil {
-		if status.Configured {
-			status.Error = "Telegram 客户端未就绪"
-		} else {
-			status.Error = ErrNotConfigured.Error()
+		s.mu.RLock()
+		_, hadAccount := s.accounts[accountID]
+		s.mu.RUnlock()
+		if !hadAccount {
+			return Status{}, ErrAccountNotFound
 		}
-		return status
+		return Status{}, ErrNotConfigured
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	value, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
-		authStatus, err := client.Auth().Status(clientCtx)
-		if err != nil {
-			return nil, err
+	_, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		_, err := w.ensureAuthorized(clientCtx, client, true)
+		if errors.Is(err, ErrNotAuthorized) {
+			return nil, nil
 		}
-		res := Status{Mode: w.config().Mode, Configured: true, Authorized: authStatus.Authorized}
-		if authStatus.Authorized {
-			res.Account = userDisplayName(authStatus.User)
-			if authStatus.User != nil {
-				res.UserID = authStatus.User.ID
-				res.Premium = authStatus.User.Premium
-			}
-		} else if workerErr := w.getError(); workerErr != "" {
-			res.Error = workerErr
-		}
-		return res, nil
+		return nil, err
 	})
 	if err != nil {
-		status.Error = err.Error()
-		return status
+		return Status{}, err
 	}
-	result, ok := value.(Status)
-	if !ok {
-		status.Error = "Telegram 状态返回异常"
-		return status
-	}
-	return result
+	return s.Status(accountID), nil
 }
 
 // StartLogin 为指定用户账号发送登录验证码.
@@ -707,8 +744,10 @@ func (s *Service) StartLogin(ctx context.Context, accountID int64) (LoginResult,
 		}
 		if status.Authorized {
 			w.loginSession = nil
+			w.updateStatus(true, status.User)
 			return LoginResult{State: "ready", Message: userDisplayName(status.User)}, nil
 		}
+		w.updateStatus(false, nil)
 		w.loginSession = auth.NewSession(client.Auth(), account.Phone, auth.SessionOptions{})
 		state, err := w.loginSession.Start(loginCtx)
 		if err != nil {
@@ -840,6 +879,7 @@ func loginResultFromState(w *worker, state auth.State) LoginResult {
 		w.loginSession = nil
 		account := ""
 		if user, ok := s.Authorization.User.AsNotEmpty(); ok {
+			w.updateStatus(true, user)
 			account = userDisplayName(user)
 		}
 		return LoginResult{State: "ready", Message: account}

@@ -37,6 +37,7 @@
 - `GET /api/task-queue/:code`: 按 6 位随机 `task_code` 返回该录制任务及关联的转码/发送任务状态.
 - `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持全局队列设置 `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), 单文件大小设置 `premium_4gb_upload` (Premium 大文件上传开关, 默认开启) 与 `single_file_size_percent` (10-95, 默认 90), 偏好设置 `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path`, 监听默认配置 `monitor_interval_seconds` (1-3600, 默认 30) 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态.
 - `GET /api/telegram/accounts`, `POST /api/telegram/accounts`, `PUT /api/telegram/accounts/:id`, `DELETE /api/telegram/accounts/:id`: Telegram 账号管理; 前端账号列表右侧操作区打开发送目标二级弹窗.
+- `POST /api/telegram/accounts/:id/refresh`: 主动从 Telegram 刷新并持久化账号登录状态.
 - `POST /api/telegram/accounts/:id/login/start`, `POST /api/telegram/accounts/:id/login/code`, `POST /api/telegram/accounts/:id/login/password`: 用户账号登录流程.
 - `POST /api/telegram/accounts/:id/targets`, `DELETE /api/telegram/targets/:id`, `POST /api/telegram/targets/:id/test`: 账号下的发送目标管理与测试.
 
@@ -56,6 +57,7 @@
 - 每个监听目标可关联一个 Telegram 账号及其一个发送目标; 录制结束后按该关联入队发送.
 - Telegram 发送目标支持 @username、t.me 链接和 -100... 数字会话 ID; 机器人数字频道 ID 通过 `channels.getChannels` 解析 access_hash; 发送目标会解析并展示频道/群组名称.
 - Telegram 账号状态使用圆点心跳样式 (已登录绿色, 未登录橙色); 账号信息默认显示 `@用户名`, 悬停显示用户 ID, 会员账号显示 `Premium` 气泡; 添加与编辑账号弹窗不因点击空白区域关闭; 普通用户账号登录验证在添加/编辑账号弹窗中进行, 新建用户账号保存后保持弹窗以便继续验证, 发送验证码按钮位于手机号输入框右侧.
+- Telegram 账号状态 `authorized`、`account`、`user_id`、`premium` 持久化在 `telegram_accounts` 表; `GET /api/telegram/accounts` 与队列逻辑直接读取数据库, 不访问 Telegram; 登录成功, worker 初始化/鉴权与账号刷新按钮同步更新这些字段; 账号未登录或发送失败时发送流程直接返回错误; Telegram 页面操作列提供单账号刷新按钮.
 - Telegram 发送单文件大小按账号当前登录状态和 `premium_4gb_upload` 设置限制: 普通账号和 bot 为 2000 MiB, Premium 账号在开启 Premium 大文件上传时为 4000 MiB, 关闭时为 2000 MiB.
 - Telegram 发送 MP4 文件时以视频消息推送 (附带时长和分辨率元数据, 支持流式播放); 其他格式以普通文件发送.
 - 前端图标统一使用 `lucide-react`, 按需导入.
