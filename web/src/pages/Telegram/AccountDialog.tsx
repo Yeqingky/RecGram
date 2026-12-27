@@ -120,7 +120,11 @@ export default function TelegramAccountDialog({
         }
       }}
     >
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="sm:max-w-md"
+        onPointerDownOutside={(event) => event.preventDefault()}
+        onInteractOutside={(event) => event.preventDefault()}
+      >
         <DialogHeader>
           <DialogTitle>{open ? title : titleRef.current}</DialogTitle>
         </DialogHeader>

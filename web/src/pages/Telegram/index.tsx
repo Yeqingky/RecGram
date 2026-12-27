@@ -105,18 +105,17 @@ export default function TelegramPage() {
     {
       key: 'identity',
       title: '账号',
-      className: 'w-[180px]',
-      render: (account) => (
-        <span className="block max-w-40 truncate">
-          {account.mode === 'user' ? (
-            account.phone || '-'
-          ) : (
-            <span className="text-xs">
-              {account.status.account || '机器人'}
-            </span>
-          )}
-        </span>
-      ),
+      className: 'w-[220px]',
+      render: (account) => {
+        const identity =
+          account.status.account ||
+          (account.mode === 'user' ? account.phone : '机器人');
+        return (
+          <span className="block max-w-52 truncate" title={identity}>
+            {identity || '-'}
+          </span>
+        );
+      },
     },
     {
       key: 'api_id',

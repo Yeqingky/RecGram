@@ -3,7 +3,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import StatusBadge from '@/components/StatusBadge';
+import StatusText from '@/components/StatusText';
 import type { TelegramStatus } from '@/services/api';
 import type { ReactNode } from 'react';
 
@@ -33,15 +33,12 @@ export default function TelegramStatusBadge({
   }
   if (status.authorized) {
     return wrapTooltip(
-      <span className="inline-flex items-center gap-1.5 text-sm">
-        <span className="size-2 shrink-0 rounded-full bg-emerald-500" />
-        已登录
-      </span>,
+      <StatusText tone="success">已登录</StatusText>,
       status.error,
     );
   }
   return wrapTooltip(
-    <StatusBadge tone="warning">未登录</StatusBadge>,
+    <StatusText tone="warning">未登录</StatusText>,
     status.error,
   );
 }
