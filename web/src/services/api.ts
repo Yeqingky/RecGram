@@ -34,6 +34,8 @@ export interface TelegramStatus {
   configured: boolean;
   authorized: boolean;
   account?: string;
+  user_id?: number;
+  premium?: boolean;
   error?: string;
 }
 

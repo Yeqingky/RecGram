@@ -39,6 +39,8 @@ type Status struct {
 	Configured bool   `json:"configured"`
 	Authorized bool   `json:"authorized"`
 	Account    string `json:"account,omitempty"`
+	UserID     int64  `json:"user_id,omitempty"`
+	Premium    bool   `json:"premium"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -650,7 +652,11 @@ func (s *Service) Status(ctx context.Context, accountID int64) Status {
 		}
 		res := Status{Mode: w.config().Mode, Configured: true, Authorized: authStatus.Authorized}
 		if authStatus.Authorized {
-			res.Account = userAccountLabel(authStatus.User)
+			res.Account = userDisplayName(authStatus.User)
+			if authStatus.User != nil {
+				res.UserID = authStatus.User.ID
+				res.Premium = authStatus.User.Premium
+			}
 		} else if workerErr := w.getError(); workerErr != "" {
 			res.Error = workerErr
 		}
@@ -871,23 +877,6 @@ func userDisplayName(user *tg.User) string {
 		return name
 	}
 	return strconv.FormatInt(user.ID, 10)
-}
-
-func userAccountLabel(user *tg.User) string {
-	if user == nil {
-		return ""
-	}
-	id := strconv.FormatInt(user.ID, 10)
-	prefix := user.Username
-	if prefix != "" {
-		prefix = "@" + prefix
-	} else {
-		prefix = strings.TrimSpace(user.FirstName + " " + user.LastName)
-	}
-	if prefix == "" {
-		return id
-	}
-	return prefix + " " + id
 }
 
 func accountValid(account store.TelegramAccount) bool {

@@ -1,6 +1,7 @@
 import ConfirmDialog from '@/components/ConfirmDialog';
 import DataTable, { type DataTableColumn } from '@/components/DataTable';
 import PageHeader from '@/components/PageHeader';
+import TelegramAccountIdentity from '@/components/TelegramAccountIdentity';
 import TelegramStatusBadge from '@/components/TelegramStatusBadge';
 import { Button } from '@/components/ui/button';
 import {
@@ -106,16 +107,13 @@ export default function TelegramPage() {
       key: 'identity',
       title: '账号',
       className: 'w-[220px]',
-      render: (account) => {
-        const identity =
-          account.status.account ||
-          (account.mode === 'user' ? account.phone : '机器人');
-        return (
-          <span className="block max-w-52 truncate" title={identity}>
-            {identity || '-'}
-          </span>
-        );
-      },
+      render: (account) => (
+        <TelegramAccountIdentity
+          status={account.status}
+          fallback={account.mode === 'user' ? account.phone : '机器人'}
+          className="max-w-52"
+        />
+      ),
     },
     {
       key: 'api_id',
