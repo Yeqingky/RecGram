@@ -101,7 +101,6 @@ func DecorateConfigNode(node *yaml.Node) {
 		setFieldComment(proxyNode, "info_proxy",
 			`# 信息获取专用代理（可选，覆盖通用代理设置）
 # 仅用于获取直播间信息、平台 API 请求等
-# 注意：通过 bililive-tools 间接获取信息的平台（如抖音）暂不受此代理设置影响
 # 如果只想为信息获取使用代理（例如解决临时 IP 封禁），可以只配置此项`, "")
 		setFieldComment(proxyNode, "download_proxy",
 			`# 下载专用代理（可选，覆盖通用代理设置）

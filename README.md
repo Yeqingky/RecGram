@@ -71,7 +71,7 @@ pnpm build
 
 ## 平台说明
 
-- 抖音平台依赖本机运行的 `bililive-tools` 服务 (`127.0.0.1:18110`).
+- 抖音平台由项目内 Go 实现直接请求抖音直播页面与接口, 支持 `live.douyin.com` 直播间与 `v.douyin.com` 短链.
 - 自定义 M3U8 直链会按 HLS 流录制.
 
 ## 数据
@@ -81,4 +81,5 @@ pnpm build
 
 ## 致谢
 
-`internal/bililive/` 中的直播平台实现及相关框架代码裁剪自 [bililive-go](https://github.com/bililive-go/bililive-go) (GPL-3.0), 仅保留 RecGram 需要的部分.
+- `internal/bililive/` 中的直播平台实现及相关框架代码裁剪自 [bililive-go](https://github.com/bililive-go/bililive-go) (GPL-3.0), 仅保留 RecGram 需要的部分.
+- 抖音平台的原生 Go 实现参考了 bililive-go v0.7.x 的 `src/live/douyin` 实现, [biliLive-tools](https://github.com/renmu123/biliLive-tools) 的接口参数与页面解析思路, 以及 [DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder) 的 `webcast/room/web/enter` 请求参数.

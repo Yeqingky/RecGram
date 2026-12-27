@@ -528,7 +528,6 @@ type Proxy struct {
 
 	// InfoProxy 信息获取专用代理（覆盖通用设置）
 	// 用于获取直播间信息、平台 API 请求等
-	// 注意：通过 bililive-tools 间接获取信息的平台（如抖音）暂不受此代理设置影响
 	InfoProxy *ProxyEntry `yaml:"info_proxy,omitempty" json:"info_proxy,omitempty"`
 
 	// DownloadProxy 下载专用代理（覆盖通用设置）
@@ -2002,9 +2001,9 @@ func NormalizeLiveRoomUrl(urlStr string) string {
 		u.Host = std
 		return u.String()
 	}
-	// 抖音直播首页分享出的 query 形态链接（如 live.douyin.com/?live_web_rid=xxx）path 为空，
-	// btools 从 path 取房间号会拿不到 → 房间信息请求必然失败，规范化为长链 https://live.douyin.com/<web_rid>。
-	// 只信任 live_web_rid（账号级稳定 web_rid），不用 room_id（可能是固化场次的真实 roomId）。
+	// 抖音直播首页分享出的 query 形态链接 (如 live.douyin.com/?live_web_rid=xxx) path 为空,
+	// 解析房间号时需要从 live_web_rid 读取, 规范化为长链 https://live.douyin.com/<web_rid>.
+	// 只信任 live_web_rid (账号级稳定 web_rid), 不用 room_id (可能是固化场次的真实 roomId).
 	if u.Host == "live.douyin.com" && strings.Trim(u.Path, "/") == "" {
 		if rid := u.Query().Get("live_web_rid"); isAllDigits(rid) {
 			return "https://live.douyin.com/" + rid
@@ -2026,8 +2025,7 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-// PlatformKeyDouyin 抖音的平台键。抖音的直播间解析依赖本地 bililive-tools 服务，
-// 需要在若干处按平台键做就绪判断，因此单独导出常量避免散落的字符串字面量。
+// PlatformKeyDouyin 抖音的平台键, 避免散落的字符串字面量.
 const PlatformKeyDouyin = "douyin"
 
 // PlatformKeyM3U8 自定义 M3U8 直播流的平台键。

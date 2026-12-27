@@ -922,9 +922,9 @@ func (w *WrappedLive) runScheduler() {
 			}
 		}
 
-		// 平台依赖的外部工具（如抖音需要的 bililive-tools）还没就绪时不发起请求。
-		// 此时请求必然失败，只会把还在启动中的本地服务打爆，并让直播间被误判为未开播；
-		// 等待期间调用方继续阻塞在 GetInfoWithInterval 上，也就不会触发录制。
+		// 平台依赖的外部工具还没就绪时不发起请求.
+		// 此时请求必然失败, 还会让直播间被误判为未开播;
+		// 等待期间调用方继续阻塞在 GetInfoWithInterval 上, 也就不会触发录制.
 		if !w.platformToolsReady() {
 			select {
 			case <-w.schedulerStop:
