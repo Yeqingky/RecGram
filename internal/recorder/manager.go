@@ -672,10 +672,10 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 	if err != nil {
 		finalErr = err
 	}
-	r.finalizeRecording(paths, hostName, roomName)
+	r.finalizeRecording(paths, hostName, roomName, finalErr)
 }
 
-func (r *runner) finalizeRecording(paths []string, hostName, roomName string) {
+func (r *runner) finalizeRecording(paths []string, hostName, roomName string, recordErr error) {
 	files := make([]RecordingFile, 0, len(paths))
 	for _, path := range paths {
 		info, err := os.Stat(path)
@@ -692,13 +692,20 @@ func (r *runner) finalizeRecording(paths []string, hostName, roomName string) {
 	if callback == nil {
 		return
 	}
+	status := "completed"
+	errMessage := ""
+	if recordErr != nil {
+		status = "failed"
+		errMessage = recordErr.Error()
+	}
 	callback(RecordingEvent{
 		URL:         r.url,
 		LiveID:      r.liveID,
 		Platform:    r.platform,
 		HostName:    hostName,
 		RoomName:    roomName,
-		Status:      "completed",
+		Status:      status,
+		Error:       errMessage,
 		Files:       files,
 		CompletedAt: time.Now(),
 	})

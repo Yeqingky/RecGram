@@ -117,6 +117,9 @@ type TelegramTarget struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+// ErrTelegramAccountDeleted 表示录制记录关联的 Telegram 账号已删除.
+var ErrTelegramAccountDeleted = errors.New("Telegram 账号已删除")
+
 const (
 	// StandardFileSizeLimitBytes 是普通 Telegram 账号和 bot 的单文件上限.
 	StandardFileSizeLimitBytes int64 = 2000 * 1024 * 1024
@@ -703,10 +706,16 @@ func (s *Store) PendingRecordings(limit int) ([]Recording, error) {
 
 // UnfinishedRecordings 返回待转码或待发送的录制记录.
 func (s *Store) UnfinishedRecordings(limit int) ([]Recording, error) {
+	return s.UnfinishedRecordingsAfter(0, limit)
+}
+
+// UnfinishedRecordingsAfter 返回 ID 大于 afterID 的待转码或待发送录制记录.
+func (s *Store) UnfinishedRecordingsAfter(afterID int64, limit int) ([]Recording, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	return s.queryRecordings(`SELECT `+recordingColumns+` FROM recordings WHERE status IN ('pending', 'ready') ORDER BY id ASC LIMIT ?`, limit)
+	return s.queryRecordings(`SELECT `+recordingColumns+` FROM recordings
+		WHERE status IN ('pending', 'ready') AND id > ? ORDER BY id ASC LIMIT ?`, afterID, limit)
 }
 
 // ResetUploadingRecordings 将中断的转码或发送任务恢复为待处理.
@@ -715,6 +724,32 @@ func (s *Store) ResetUploadingRecordings() error {
 		SET status = CASE WHEN status = 'uploading' THEN 'ready' ELSE 'pending' END, error = ''
 		WHERE status IN ('converting', 'uploading')`)
 	return err
+}
+
+// FailOrphanedRecordings 将仍指向已删除 Telegram 账号的未结束录制记录及队列任务标记为失败.
+func (s *Store) FailOrphanedRecordings(now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	message := ErrTelegramAccountDeleted.Error()
+	if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = ?
+		WHERE status IN ('pending', 'converting', 'ready', 'uploading')
+			AND telegram_account_id > 0
+			AND NOT EXISTS (SELECT 1 FROM telegram_accounts WHERE id = recordings.telegram_account_id)`, message); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE queue_history SET status = 'failed', message = ?, finished_at = ?
+		WHERE finished_at = 0 AND queue IN ('convert', 'send')
+			AND recording_id IN (
+				SELECT id FROM recordings
+				WHERE telegram_account_id > 0 AND status = 'failed' AND error = ?
+					AND NOT EXISTS (SELECT 1 FROM telegram_accounts WHERE id = recordings.telegram_account_id)
+			)`, message, now, message); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecoverInterruptedQueueTasks 恢复服务重启时中断的队列任务.
@@ -744,8 +779,20 @@ func (s *Store) SetRecordingConverted(id int64, outputs []RecordingOutput) error
 	if len(outputs) > 0 && !outputs[0].Original {
 		convertedPath = outputs[0].Path
 	}
-	_, err = s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = ?, uploaded_at = 0 WHERE id = ?`, string(outputsJSON), convertedPath, id)
-	return err
+	res, err := s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = ?, uploaded_at = 0
+		WHERE id = ? AND (telegram_account_id <= 0 OR EXISTS (SELECT 1 FROM telegram_accounts WHERE id = recordings.telegram_account_id))`,
+		string(outputsJSON), convertedPath, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrTelegramAccountDeleted
+	}
+	return nil
 }
 
 // MarkRecordingReady 保存原始分片输出并将记录置为待发送.
@@ -754,8 +801,20 @@ func (s *Store) MarkRecordingReady(id int64, outputs []RecordingOutput) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = '', uploaded_at = 0 WHERE id = ?`, string(outputsJSON), id)
-	return err
+	res, err := s.db.Exec(`UPDATE recordings SET status = 'ready', error = '', outputs_json = ?, converted_path = '', uploaded_at = 0
+		WHERE id = ? AND (telegram_account_id <= 0 OR EXISTS (SELECT 1 FROM telegram_accounts WHERE id = recordings.telegram_account_id))`,
+		string(outputsJSON), id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrTelegramAccountDeleted
+	}
+	return nil
 }
 
 // MarkRecordingOutputSent 保存单个上传输出已发送的状态.
@@ -1305,12 +1364,17 @@ func (s *Store) DeleteTelegramAccount(id int64) error {
 	if _, err := tx.Exec(`UPDATE targets SET telegram_account_id = 0, telegram_target_id = 0 WHERE telegram_account_id = ?`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = 'Telegram 账号已删除' WHERE telegram_account_id = ? AND status IN ('pending', 'uploading')`, id); err != nil {
+	if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = ?
+		WHERE telegram_account_id = ? AND status IN ('pending', 'converting', 'ready', 'uploading')`,
+		ErrTelegramAccountDeleted.Error(), id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE queue_history SET status = 'failed', message = 'Telegram 账号已删除', finished_at = ?
-		WHERE finished_at = 0 AND recording_id IN (SELECT id FROM recordings WHERE telegram_account_id = ? AND status = 'failed')`,
-		time.Now().Unix(), id); err != nil {
+	if _, err := tx.Exec(`UPDATE queue_history SET status = 'failed', message = ?, finished_at = ?
+		WHERE finished_at = 0 AND queue IN ('convert', 'send')
+			AND recording_id IN (
+				SELECT id FROM recordings WHERE telegram_account_id = ? AND status = 'failed' AND error = ?
+			)`,
+		ErrTelegramAccountDeleted.Error(), time.Now().Unix(), id, ErrTelegramAccountDeleted.Error()); err != nil {
 		return err
 	}
 	return tx.Commit()

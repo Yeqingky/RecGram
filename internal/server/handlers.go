@@ -230,6 +230,7 @@ func (s *Server) addTarget(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
+	s.triggerTargetUpdate()
 	c.JSON(http.StatusCreated, targetToDTO(target, status, true))
 }
 
@@ -304,6 +305,7 @@ func (s *Server) updateTarget(c *gin.Context) {
 		}
 	}
 	status, ok := s.rec.Room(target.URL)
+	s.triggerTargetUpdate()
 	c.JSON(http.StatusOK, targetToDTO(target, status, ok))
 }
 
@@ -364,6 +366,7 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 	}
 	s.applyMonitorIntervals()
 	status, ok := s.rec.Room(target.URL)
+	s.triggerTargetUpdate()
 	c.JSON(http.StatusOK, targetToDTO(target, status, ok))
 }
 
@@ -390,6 +393,7 @@ func (s *Server) deleteTarget(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	s.triggerTargetUpdate()
 	s.triggerQueueUpdate()
 	c.Status(http.StatusNoContent)
 }
@@ -538,6 +542,7 @@ func (s *Server) updateSettings(c *gin.Context) {
 		return
 	}
 	ffmpegPath := strings.TrimSpace(req.FFmpegPath)
+	ffmpeg.InvalidateCache()
 	if ffmpegPath != "" {
 		if _, err := ffmpeg.Resolve(c.Request.Context(), ffmpegPath); err != nil {
 			writeError(c, http.StatusBadRequest, err)
@@ -657,6 +662,44 @@ func (s *Server) buildTaskQueue() (taskQueueDTO, error) {
 	if err != nil {
 		return taskQueueDTO{}, err
 	}
+	associations, err := s.buildQueueAssociations(recordingQueue, convertQueue, sendQueue)
+	if err != nil {
+		return taskQueueDTO{}, err
+	}
+	return taskQueueDTO{
+		Recording:    recordingQueue,
+		Convert:      convertQueue,
+		Send:         sendQueue,
+		Associations: associations,
+	}, nil
+}
+
+func (s *Server) buildTaskQueueDynamic() (taskQueueDTO, error) {
+	recordingQueue, err := s.buildUnfinishedQueue("recording")
+	if err != nil {
+		return taskQueueDTO{}, err
+	}
+	convertQueue, err := s.buildUnfinishedQueue("convert")
+	if err != nil {
+		return taskQueueDTO{}, err
+	}
+	sendQueue, err := s.buildUnfinishedQueue("send")
+	if err != nil {
+		return taskQueueDTO{}, err
+	}
+	associations, err := s.buildQueueAssociations(recordingQueue, convertQueue, sendQueue)
+	if err != nil {
+		return taskQueueDTO{}, err
+	}
+	return taskQueueDTO{
+		Recording:    recordingQueue,
+		Convert:      convertQueue,
+		Send:         sendQueue,
+		Associations: associations,
+	}, nil
+}
+
+func (s *Server) buildQueueAssociations(recordingQueue, convertQueue, sendQueue queueDTO) (map[string][]queueTaskDTO, error) {
 	codeSet := make(map[string]bool)
 	collectTaskCodes(recordingQueue, codeSet)
 	collectTaskCodes(convertQueue, codeSet)
@@ -666,24 +709,20 @@ func (s *Server) buildTaskQueue() (taskQueueDTO, error) {
 		codes = append(codes, code)
 	}
 	associations := make(map[string][]queueTaskDTO)
-	if len(codes) > 0 {
-		relatedTasks, err := s.st.ListQueueTasksByCodes(codes)
-		if err != nil {
-			return taskQueueDTO{}, err
-		}
-		for _, task := range relatedTasks {
-			if task.TaskCode == "" {
-				continue
-			}
-			associations[task.TaskCode] = append(associations[task.TaskCode], s.queueTaskHistoryToDTO(task))
-		}
+	if len(codes) == 0 {
+		return associations, nil
 	}
-	return taskQueueDTO{
-		Recording:    recordingQueue,
-		Convert:      convertQueue,
-		Send:         sendQueue,
-		Associations: associations,
-	}, nil
+	relatedTasks, err := s.st.ListQueueTasksByCodes(codes)
+	if err != nil {
+		return nil, err
+	}
+	for _, task := range relatedTasks {
+		if task.TaskCode == "" {
+			continue
+		}
+		associations[task.TaskCode] = append(associations[task.TaskCode], s.queueTaskHistoryToDTO(task))
+	}
+	return associations, nil
 }
 
 func collectTaskCodes(queue queueDTO, codes map[string]bool) {
@@ -723,32 +762,9 @@ func (s *Server) getTaskAssociation(c *gin.Context) {
 }
 
 func (s *Server) buildQueue(queue string) (queueDTO, error) {
-	unfinished, err := s.st.ListUnfinishedQueueTasks(queue)
+	queueData, err := s.buildUnfinishedQueue(queue)
 	if err != nil {
 		return queueDTO{}, err
-	}
-	recordingSizes := map[string]int64{}
-	if queue == "recording" {
-		for _, room := range s.rec.Rooms() {
-			if room.Recording {
-				recordingSizes[room.URL] = room.RecordingSize
-			}
-		}
-	}
-	active := make([]queueTaskDTO, 0)
-	queued := make([]queueTaskDTO, 0)
-	for _, task := range unfinished {
-		dto := s.queueTaskHistoryToDTO(task)
-		if dto.State == "active" {
-			if queue == "recording" {
-				if size, ok := recordingSizes[task.TargetURL]; ok {
-					dto.FileSize = size
-				}
-			}
-			active = append(active, dto)
-		} else {
-			queued = append(queued, dto)
-		}
 	}
 	finished, err := s.st.ListFinishedQueueTasks(queue, 200)
 	if err != nil {
@@ -758,7 +774,40 @@ func (s *Server) buildQueue(queue string) (queueDTO, error) {
 	for _, task := range finished {
 		history = append(history, s.queueTaskHistoryToDTO(task))
 	}
-	return queueDTO{Active: active, Queued: queued, History: history}, nil
+	queueData.History = history
+	return queueData, nil
+}
+
+func (s *Server) buildUnfinishedQueue(queue string) (queueDTO, error) {
+	unfinished, err := s.st.ListUnfinishedQueueTasks(queue)
+	if err != nil {
+		return queueDTO{}, err
+	}
+	active := make([]queueTaskDTO, 0)
+	queued := make([]queueTaskDTO, 0)
+	var recordingSizes map[string]int64
+	for _, task := range unfinished {
+		dto := s.queueTaskHistoryToDTO(task)
+		if dto.State != "active" {
+			queued = append(queued, dto)
+			continue
+		}
+		if queue == "recording" && s.rec != nil {
+			if recordingSizes == nil {
+				recordingSizes = make(map[string]int64)
+				for _, room := range s.rec.Rooms() {
+					if room.Recording {
+						recordingSizes[room.URL] = room.RecordingSize
+					}
+				}
+			}
+			if size, ok := recordingSizes[task.TargetURL]; ok {
+				dto.FileSize = size
+			}
+		}
+		active = append(active, dto)
+	}
+	return queueDTO{Active: active, Queued: queued}, nil
 }
 
 func (s *Server) queueTaskHistoryToDTO(task store.QueueHistory) queueTaskDTO {
@@ -1044,6 +1093,7 @@ func (s *Server) deleteTelegramAccount(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	s.triggerQueues()
 	c.Status(http.StatusNoContent)
 }
 

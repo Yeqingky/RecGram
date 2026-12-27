@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,18 +20,62 @@ var ErrNotFound = errors.New("未检测到 ffmpeg, 请安装或设置 FFmpeg 路
 
 const checkTimeout = 5 * time.Second
 
+type cachedFFmpeg struct {
+	path    string
+	version string
+}
+
+var (
+	ffmpegCacheMu sync.RWMutex
+	resolveCache  = make(map[string]cachedFFmpeg)
+	versionCache  = make(map[string]string)
+)
+
+// InvalidateCache 清空已缓存的 FFmpeg 解析路径与版本号.
+func InvalidateCache() {
+	ffmpegCacheMu.Lock()
+	resolveCache = make(map[string]cachedFFmpeg)
+	versionCache = make(map[string]string)
+	ffmpegCacheMu.Unlock()
+}
+
+func normalizeConfigured(configured string) string {
+	return strings.Trim(strings.TrimSpace(configured), "\"'")
+}
+
 // Resolve 返回可用的 ffmpeg 可执行文件路径.
 func Resolve(ctx context.Context, configured string) (string, error) {
-	configured = strings.Trim(strings.TrimSpace(configured), "\"'")
+	configured = normalizeConfigured(configured)
+	ffmpegCacheMu.RLock()
+	entry, ok := resolveCache[configured]
+	ffmpegCacheMu.RUnlock()
+	if ok {
+		return entry.path, nil
+	}
+	path, version, err := resolveUncached(ctx, configured)
+	if err != nil {
+		return "", err
+	}
+	ffmpegCacheMu.Lock()
+	resolveCache[configured] = cachedFFmpeg{path: path, version: version}
+	if version != "" {
+		versionCache[path] = version
+	}
+	ffmpegCacheMu.Unlock()
+	return path, nil
+}
+
+func resolveUncached(ctx context.Context, configured string) (string, string, error) {
 	if configured != "" {
 		path, err := exec.LookPath(configured)
 		if err != nil {
-			return "", fmt.Errorf("FFmpeg 路径无效: %w", err)
+			return "", "", fmt.Errorf("FFmpeg 路径无效: %w", err)
 		}
-		if err := verify(ctx, path); err != nil {
-			return "", fmt.Errorf("FFmpeg 不可用: %w", err)
+		version, err := verify(ctx, path)
+		if err != nil {
+			return "", "", fmt.Errorf("FFmpeg 不可用: %w", err)
 		}
-		return path, nil
+		return path, version, nil
 	}
 	candidates := make([]string, 0, 4)
 	if path, err := exec.LookPath("ffmpeg"); err == nil {
@@ -48,36 +93,53 @@ func Resolve(ctx context.Context, configured string) (string, error) {
 			continue
 		}
 		found = true
-		if err := verify(ctx, candidate); err == nil {
-			return candidate, nil
+		version, err := verify(ctx, candidate)
+		if err == nil {
+			return candidate, version, nil
 		} else {
 			lastErr = err
 		}
 	}
 	if found && lastErr != nil {
-		return "", fmt.Errorf("FFmpeg 不可用: %w", lastErr)
+		return "", "", fmt.Errorf("FFmpeg 不可用: %w", lastErr)
 	}
-	return "", ErrNotFound
+	return "", "", ErrNotFound
 }
 
-func verify(ctx context.Context, path string) error {
+func verify(ctx context.Context, path string) (string, error) {
+	output, err := runVersionCommand(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(strings.ToLower(string(output)), "ffmpeg version") {
+		return "", errors.New("不是有效的 ffmpeg 可执行文件")
+	}
+	return parseVersion(output)
+}
+
+func parseVersion(output []byte) (string, error) {
+	fields := strings.Fields(firstLine(string(output)))
+	if len(fields) < 3 || !strings.EqualFold(fields[0], "ffmpeg") || !strings.EqualFold(fields[1], "version") {
+		return "", errors.New("不是有效的 ffmpeg 可执行文件")
+	}
+	return fields[2], nil
+}
+
+func runVersionCommand(ctx context.Context, path string) ([]byte, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	output, err := exec.CommandContext(checkCtx, path, "-version").CombinedOutput()
 	if err != nil {
 		if checkCtx.Err() != nil && ctx.Err() == nil {
-			return errors.New("检查超时")
+			return nil, errors.New("检查超时")
 		}
 		msg := strings.TrimSpace(string(output))
 		if msg == "" {
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("%w: %s", err, firstLine(msg))
+		return nil, fmt.Errorf("%w: %s", err, firstLine(msg))
 	}
-	if !strings.HasPrefix(strings.ToLower(string(output)), "ffmpeg version") {
-		return errors.New("不是有效的 ffmpeg 可执行文件")
-	}
-	return nil
+	return output, nil
 }
 
 func firstLine(value string) string {
@@ -89,17 +151,24 @@ func firstLine(value string) string {
 
 // Version 返回 ffmpeg 的完整版本号.
 func Version(ctx context.Context, path string) (string, error) {
-	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
-	output, err := exec.CommandContext(checkCtx, path, "-version").CombinedOutput()
+	ffmpegCacheMu.RLock()
+	version, ok := versionCache[path]
+	ffmpegCacheMu.RUnlock()
+	if ok && version != "" {
+		return version, nil
+	}
+	output, err := runVersionCommand(ctx, path)
 	if err != nil {
 		return "", err
 	}
-	fields := strings.Fields(firstLine(string(output)))
-	if len(fields) < 3 || !strings.EqualFold(fields[0], "ffmpeg") || !strings.EqualFold(fields[1], "version") {
-		return "", errors.New("不是有效的 ffmpeg 可执行文件")
+	version, err = parseVersion(output)
+	if err != nil {
+		return "", err
 	}
-	return fields[2], nil
+	ffmpegCacheMu.Lock()
+	versionCache[path] = version
+	ffmpegCacheMu.Unlock()
+	return version, nil
 }
 
 // VideoInfo 表示视频的基本信息.

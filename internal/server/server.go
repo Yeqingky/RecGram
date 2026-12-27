@@ -24,24 +24,25 @@ import (
 
 // Server 聚合录制管理、Telegram 服务与 HTTP API.
 type Server struct {
-	ctx               context.Context
-	cancel            context.CancelFunc
-	st                *store.Store
-	dataDir           string
-	rec               *recorder.Manager
-	tg                *telegram.Service
-	router            *gin.Engine
-	convertWake       chan struct{}
-	sendWake          chan struct{}
-	targetWake        chan struct{}
-	queueWake         chan struct{}
-	targetBroker      *sseBroker
-	queueBroker       *sseBroker
-	queueSnapshot     []byte
-	queueMetaSnapshot []byte
-	queueMetaVersion  int64
-	wg                sync.WaitGroup
-	queueSyncMu       sync.Mutex
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	st                       *store.Store
+	dataDir                  string
+	rec                      *recorder.Manager
+	tg                       *telegram.Service
+	router                   *gin.Engine
+	convertWake              chan struct{}
+	sendWake                 chan struct{}
+	targetWake               chan struct{}
+	queueWake                chan struct{}
+	targetBroker             *sseBroker
+	queueBroker              *sseBroker
+	queueSnapshot            []byte
+	queueMetaSnapshot        []byte
+	queueDynamicMetaSnapshot []byte
+	queueMetaVersion         int64
+	wg                       sync.WaitGroup
+	queueSyncMu              sync.Mutex
 
 	taskMu         sync.Mutex
 	convertTasks   map[int64]activeTask
@@ -111,8 +112,14 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 	if err := st.RecoverInterruptedQueueTasks(time.Now().Unix()); err != nil {
 		log.Printf("重置队列任务状态失败: %v", err)
 	}
+	if err := st.FailOrphanedRecordings(time.Now().Unix()); err != nil {
+		log.Printf("清理失效 Telegram 账号录制失败: %v", err)
+	}
 	if err := cleanupConvertTempFiles(filepath.Join(dataDir, "converted")); err != nil {
 		log.Printf("清理转码临时文件失败: %v", err)
+	}
+	if err := cleanupRecordingTempFiles(filepath.Join(dataDir, "recordings")); err != nil {
+		log.Printf("清理录制临时文件失败: %v", err)
 	}
 	s.setupRouter()
 	s.wg.Add(4)
@@ -246,6 +253,14 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 			status = "pending"
 		}
 	}
+	recordErr := ""
+	if event.Status == "failed" {
+		status = "failed"
+		recordErr = event.Error
+		if recordErr == "" {
+			recordErr = "录制失败"
+		}
+	}
 	createdAt := event.CompletedAt.Unix()
 	if createdAt == 0 {
 		createdAt = time.Now().Unix()
@@ -268,6 +283,7 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 		FileSize:          fileSize,
 		Files:             files,
 		Status:            status,
+		Error:             recordErr,
 		TelegramAccountID: accountID,
 		TelegramTargetID:  targetID,
 		TelegramChat:      chatID,
@@ -294,6 +310,23 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 			log.Printf("创建队列任务失败: %v", err)
 		}
 		s.triggerQueues()
+	case "failed":
+		if _, err := s.st.CreateQueueTask(store.QueueHistory{
+			Queue:       "send",
+			TaskID:      rec.TaskID,
+			RecordingID: rec.ID,
+			FileName:    rec.FileName,
+			HostName:    rec.HostName,
+			RoomName:    rec.RoomName,
+			TargetURL:   rec.TargetURL,
+			Status:      "failed",
+			Message:     recordErr,
+			FileSize:    rec.FileSize,
+			CreatedAt:   createdAt,
+			FinishedAt:  createdAt,
+		}); err != nil {
+			log.Printf("保存录制失败发送队列任务失败: %v", err)
+		}
 	case "skipped":
 		if _, err := s.st.CreateQueueTask(store.QueueHistory{
 			Queue:       "send",
@@ -318,11 +351,22 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 func (s *Server) ensureRecordingTaskForEvent(rec store.Recording, finishedAt int64) (int64, error) {
 	s.queueSyncMu.Lock()
 	defer s.queueSyncMu.Unlock()
+	taskStatus := "completed"
+	taskMessage := ""
+	if rec.Status == "failed" {
+		taskStatus = "failed"
+		taskMessage = rec.Error
+	}
 	var taskID int64
 	task, err := s.st.GetUnfinishedRecordingQueueTaskByURL(rec.TargetURL)
 	if err == nil {
 		if err := s.st.FinishRecordingQueueTask(task.ID, rec.ID, rec.FileName, rec.FileSize, rec.HostName, rec.RoomName, rec.TargetURL, finishedAt); err != nil {
 			return 0, err
+		}
+		if taskStatus != "completed" {
+			if err := s.st.UpdateQueueTask(task.ID, taskStatus, taskMessage, finishedAt); err != nil {
+				return 0, err
+			}
 		}
 		taskID = task.ID
 	} else if errors.Is(err, sql.ErrNoRows) {
@@ -333,7 +377,8 @@ func (s *Server) ensureRecordingTaskForEvent(rec store.Recording, finishedAt int
 			HostName:    rec.HostName,
 			RoomName:    rec.RoomName,
 			TargetURL:   rec.TargetURL,
-			Status:      "completed",
+			Status:      taskStatus,
+			Message:     taskMessage,
 			FileSize:    rec.FileSize,
 			CreatedAt:   rec.CreatedAt,
 			FinishedAt:  finishedAt,
@@ -719,6 +764,12 @@ func (s *Server) runConvertTask(rec store.Recording, taskRowID int64, settings s
 		if converted {
 			removeOutputs(outputs)
 		}
+		if errors.Is(saveErr, store.ErrTelegramAccountDeleted) {
+			_ = s.st.UpdateRecordingStatus(rec.ID, "failed", saveErr.Error(), 0)
+			_ = s.st.UpdateQueueTask(taskRowID, "failed", saveErr.Error(), finishedAt)
+			log.Printf("保存转码结果失败: %s: %v", rec.FileName, saveErr)
+			return
+		}
 		errMsg := "保存转码结果失败: " + saveErr.Error()
 		_ = s.st.UpdateRecordingStatus(rec.ID, "pending", errMsg, 0)
 		_ = s.st.UpdateQueueTask(taskRowID, "queued", errMsg, 0)
@@ -878,6 +929,64 @@ func cleanupConvertTempFiles(dir string) error {
 	return nil
 }
 
+func cleanupRecordingTempFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if entry.IsDir() {
+			if err := cleanupRecordingTempFiles(path); err != nil {
+				log.Printf("清理录制临时文件失败: %s: %v", path, err)
+			}
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".hls-segment-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("删除录制临时文件失败: %s: %v", path, err)
+		}
+	}
+	return nil
+}
+
+const sendCandidatePageSize = 50
+
+func (s *Server) nextSendRecording(settings store.Settings) (store.Recording, store.Settings, bool, error) {
+	afterID := int64(0)
+	for {
+		recordings, err := s.st.UnfinishedRecordingsAfter(afterID, sendCandidatePageSize)
+		if err != nil {
+			return store.Recording{}, store.Settings{}, false, err
+		}
+		if len(recordings) == 0 {
+			return store.Recording{}, store.Settings{}, false, nil
+		}
+		for _, candidate := range recordings {
+			afterID = candidate.ID
+			effective := s.effectiveSettings(settings, candidate)
+			if candidate.Status == "pending" && len(candidate.Outputs) == 0 {
+				continue
+			}
+			if candidate.TelegramAccountID > 0 && candidate.TelegramChat != "" {
+				if !s.tg.Status(candidate.TelegramAccountID).Authorized {
+					continue
+				}
+			}
+			return candidate, effective, true, nil
+		}
+		if len(recordings) < sendCandidatePageSize {
+			return store.Recording{}, store.Settings{}, false, nil
+		}
+	}
+}
+
 func (s *Server) sendLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -901,22 +1010,9 @@ func (s *Server) sendLoop() {
 			if limit > 0 && s.sendTaskCount() >= limit {
 				break
 			}
-			recordings, err := s.st.UnfinishedRecordings(50)
+			rec, taskSettings, found, err := s.nextSendRecording(settings)
 			if err != nil {
 				log.Printf("查询待发送录制失败: %v", err)
-				break
-			}
-			var rec store.Recording
-			var taskSettings store.Settings
-			found := false
-			for _, candidate := range recordings {
-				effective := s.effectiveSettings(settings, candidate)
-				if candidate.Status == "pending" && len(candidate.Outputs) == 0 {
-					continue
-				}
-				rec = candidate
-				taskSettings = effective
-				found = true
 				break
 			}
 			if !found {
@@ -932,10 +1028,6 @@ func (s *Server) sendLoop() {
 				_ = s.st.UpdateRecordingStatus(rec.ID, "failed", msg, 0)
 				_ = s.st.UpdateQueueTask(taskRowID, "failed", msg, time.Now().Unix())
 				continue
-			}
-			status := s.tg.Status(rec.TelegramAccountID)
-			if !status.Authorized {
-				break
 			}
 			taskRowID, err := s.ensureStageTask("send", &rec)
 			if err != nil {

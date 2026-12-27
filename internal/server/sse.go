@@ -122,7 +122,7 @@ func (s *Server) eventLoop() {
 		case <-targetTicker.C:
 			s.publishTargets(true)
 		case <-queueTicker.C:
-			s.publishTaskQueue()
+			s.publishTaskQueueDynamic()
 		}
 	}
 }
@@ -162,10 +162,47 @@ func (s *Server) publishTaskQueue() {
 		s.queueMetaSnapshot = meta
 		s.queueMetaVersion++
 	}
+	activeMeta, err := taskQueueActiveMetaSignature(queue)
+	if err != nil {
+		log.Printf("序列化任务队列动态元数据失败: %v", err)
+	} else {
+		s.queueDynamicMetaSnapshot = activeMeta
+	}
 	event := buildTaskQueueEvent(queue, s.queueMetaVersion)
 	data, err := json.Marshal(event)
 	if err != nil {
 		log.Printf("序列化任务队列推送失败: %v", err)
+		return
+	}
+	if bytes.Equal(s.queueSnapshot, data) {
+		return
+	}
+	s.queueSnapshot = data
+	s.queueBroker.publish(data, false)
+}
+
+func (s *Server) publishTaskQueueDynamic() {
+	if !s.queueBroker.hasClients() {
+		return
+	}
+	queue, err := s.buildTaskQueueDynamic()
+	if err != nil {
+		log.Printf("构建任务队列动态推送失败: %v", err)
+		return
+	}
+	activeMeta, err := taskQueueActiveMetaSignature(queue)
+	if err != nil {
+		log.Printf("序列化任务队列动态元数据失败: %v", err)
+		return
+	}
+	if !bytes.Equal(s.queueDynamicMetaSnapshot, activeMeta) {
+		s.queueDynamicMetaSnapshot = activeMeta
+		s.queueMetaVersion++
+	}
+	event := buildTaskQueueEvent(queue, s.queueMetaVersion)
+	data, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("序列化任务队列动态推送失败: %v", err)
 		return
 	}
 	if bytes.Equal(s.queueSnapshot, data) {
@@ -213,6 +250,47 @@ func taskQueueMetaSignature(queue taskQueueDTO) ([]byte, error) {
 		"send":      queueHistoryIDs(queue.Send),
 	}
 	return json.Marshal(taskQueueMetaStateDTO{Tasks: result, History: history})
+}
+
+func taskQueueActiveMetaSignature(queue taskQueueDTO) ([]byte, error) {
+	metas := make(map[int64]queueTaskMetaDTO)
+	activeCodes := make(map[string]bool)
+	collect := func(tasks []queueTaskDTO) {
+		for _, task := range tasks {
+			metas[task.QueueTaskID] = queueTaskMetaDTO{
+				QueueTaskID: task.QueueTaskID,
+				ID:          task.ID,
+				Queue:       task.Queue,
+				TaskCode:    task.TaskCode,
+				FileName:    task.FileName,
+				HostName:    task.HostName,
+				RoomName:    task.RoomName,
+				TargetURL:   task.TargetURL,
+				CreatedAt:   task.CreatedAt,
+			}
+			if task.TaskCode != "" {
+				activeCodes[task.TaskCode] = true
+			}
+		}
+	}
+	for _, section := range []queueDTO{queue.Recording, queue.Convert, queue.Send} {
+		collect(section.Active)
+		collect(section.Queued)
+	}
+	for code, tasks := range queue.Associations {
+		if !activeCodes[code] {
+			continue
+		}
+		collect(tasks)
+	}
+	result := make([]queueTaskMetaDTO, 0, len(metas))
+	for _, meta := range metas {
+		result = append(result, meta)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].QueueTaskID < result[j].QueueTaskID
+	})
+	return json.Marshal(result)
 }
 
 func queueHistoryIDs(queue queueDTO) []int64 {
