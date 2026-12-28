@@ -205,6 +205,7 @@ func (s *Server) listTargets(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	result = parseTargetQuery(c).apply(result)
 	c.JSON(http.StatusOK, result)
 }
 

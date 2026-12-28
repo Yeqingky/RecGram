@@ -356,7 +356,12 @@ func buildTaskQueueEvent(queue taskQueueDTO, metaVersion int64) taskQueueEventDT
 }
 
 func (s *Server) streamTargets(c *gin.Context) {
-	s.serveSSE(c, s.targetBroker, s.triggerTargetUpdate)
+	query := parseTargetQuery(c)
+	if query.empty() {
+		s.serveSSE(c, s.targetBroker, s.triggerTargetUpdate)
+		return
+	}
+	s.serveSSEWithTransform(c, s.targetBroker, s.triggerTargetUpdate, query.transform)
 }
 
 func (s *Server) streamTaskQueue(c *gin.Context) {
@@ -364,6 +369,10 @@ func (s *Server) streamTaskQueue(c *gin.Context) {
 }
 
 func (s *Server) serveSSE(c *gin.Context, broker *sseBroker, wake func()) {
+	s.serveSSEWithTransform(c, broker, wake, nil)
+}
+
+func (s *Server) serveSSEWithTransform(c *gin.Context, broker *sseBroker, wake func(), transform func([]byte) ([]byte, error)) {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		writeError(c, http.StatusInternalServerError, errors.New("当前连接不支持 SSE"))
@@ -380,14 +389,27 @@ func (s *Server) serveSSE(c *gin.Context, broker *sseBroker, wake func()) {
 	flusher.Flush()
 	wake()
 
+	var lastSent []byte
 	send := func(data []byte) bool {
 		if len(data) == 0 {
+			return true
+		}
+		if transform != nil {
+			transformed, err := transform(data)
+			if err != nil {
+				log.Printf("转换 SSE 推送数据失败: %v", err)
+				return true
+			}
+			data = transformed
+		}
+		if len(data) == 0 || (len(lastSent) > 0 && bytes.Equal(lastSent, data)) {
 			return true
 		}
 		if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
 			return false
 		}
 		flusher.Flush()
+		lastSent = append(lastSent[:0], data...)
 		return true
 	}
 	if !send(initial) {

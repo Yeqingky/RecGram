@@ -13,12 +13,19 @@ import {
 import {
   api,
   type Settings,
+  type SortDirection,
   type Target,
+  type TargetQuery,
+  type TargetSortKey,
   type TelegramAccount,
+  targetQueryString,
 } from '@/services/api';
 import { useEventStream } from '@/hooks/useEventStream';
 import { errorMessage, formatElapsedTime } from '@/utils/format';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Link as LinkIcon,
   Loader2,
   Pause,
@@ -26,38 +33,110 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import TargetEditDialog from './TargetEditDialog';
+
+interface TargetSortState {
+  key: TargetSortKey;
+  direction: SortDirection;
+}
+
+function SortableHeader({
+  label,
+  direction,
+  onClick,
+}: {
+  label: string;
+  direction: SortDirection | null;
+  onClick: () => void;
+}) {
+  const Icon =
+    direction === 'asc'
+      ? ArrowUp
+      : direction === 'desc'
+        ? ArrowDown
+        : ArrowUpDown;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex items-center gap-1 rounded-sm hover:text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      {label}
+      <Icon
+        className={
+          direction ? 'size-3.5' : 'size-3.5 text-muted-foreground'
+        }
+        aria-hidden="true"
+      />
+    </button>
+  );
+}
 
 export default function TargetsPage() {
   const [targets, setTargets] = useState<Target[]>([]);
   const [accounts, setAccounts] = useState<TelegramAccount[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [url, setUrl] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<TargetSortState | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [switchingId, setSwitchingId] = useState<number | null>(null);
   const [editingTarget, setEditingTarget] = useState<Target | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const initializedRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
-  const refresh = useCallback(async (showLoading = false) => {
-    if (showLoading) {
-      setLoading(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const targetQuery = useMemo<TargetQuery>(() => {
+    const query: TargetQuery = {};
+    if (search) {
+      query.search = search;
     }
-    try {
-      const data = await api.listTargets();
-      setTargets(data);
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
+    if (sort) {
+      query.sort_by = sort.key;
+      query.sort_order = sort.direction;
+    }
+    return query;
+  }, [search, sort]);
+  const queryPath = useMemo(
+    () => targetQueryString(targetQuery),
+    [targetQuery],
+  );
+
+  const refresh = useCallback(
+    async (showLoading = false) => {
+      const requestId = ++requestSeqRef.current;
       if (showLoading) {
-        setLoading(false);
+        setLoading(true);
       }
-    }
-  }, []);
+      try {
+        const data = await api.listTargets(targetQuery);
+        if (requestId === requestSeqRef.current) {
+          setTargets(data);
+        }
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        if (showLoading) {
+          setLoading(false);
+        }
+      }
+    },
+    [targetQuery],
+  );
 
   const refreshAccounts = useCallback(async () => {
     try {
@@ -68,7 +147,12 @@ export default function TargetsPage() {
   }, []);
 
   useEffect(() => {
-    refresh(true);
+    const showLoading = !initializedRef.current;
+    initializedRef.current = true;
+    void refresh(showLoading);
+  }, [refresh]);
+
+  useEffect(() => {
     refreshAccounts();
     api
       .getSettings()
@@ -76,12 +160,25 @@ export default function TargetsPage() {
       .catch(() => {});
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [refresh, refreshAccounts]);
+  }, [refreshAccounts]);
 
-  useEventStream<Target[]>('/api/events/targets', (data) => {
+  useEventStream<Target[]>(`/api/events/targets${queryPath}`, (data) => {
+    requestSeqRef.current += 1;
     setTargets(data);
     setLoading(false);
   });
+
+  const toggleSort = (key: TargetSortKey) => {
+    setSort((current) => {
+      if (!current || current.key !== key) {
+        return { key, direction: 'asc' };
+      }
+      return {
+        key,
+        direction: current.direction === 'asc' ? 'desc' : 'asc',
+      };
+    });
+  };
 
   const handleAdd = async () => {
     const value = url.trim();
@@ -194,7 +291,13 @@ export default function TargetsPage() {
     },
     {
       key: 'platform',
-      title: '平台',
+      title: (
+        <SortableHeader
+          label="平台"
+          direction={sort?.key === 'platform' ? sort.direction : null}
+          onClick={() => toggleSort('platform')}
+        />
+      ),
       className: 'w-[110px]',
       render: (target) => target.platform || '-',
     },
@@ -214,7 +317,13 @@ export default function TargetsPage() {
     },
     {
       key: 'status',
-      title: '状态',
+      title: (
+        <SortableHeader
+          label="状态"
+          direction={sort?.key === 'status' ? sort.direction : null}
+          onClick={() => toggleSort('status')}
+        />
+      ),
       className: 'w-[120px]',
       render: (target) => renderStatus(target),
     },
@@ -312,29 +421,41 @@ export default function TargetsPage() {
         }
       />
       <div className="flex flex-col gap-4">
-        <div className="flex w-full max-w-xl">
-          <div className="relative flex-1">
-            <LinkIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex w-full max-w-xl">
+            <div className="relative flex-1">
+              <LinkIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={url}
+                onChange={(event) => setUrl(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    handleAdd();
+                  }
+                }}
+                className="rounded-r-none pl-8"
+                placeholder="直播间地址"
+              />
+            </div>
+            <Button
+              className="rounded-l-none"
+              disabled={submitting}
+              onClick={handleAdd}
+            >
+              {submitting ? <Loader2 className="animate-spin" /> : <Plus />}
+              添加监听
+            </Button>
+          </div>
+          <div className="relative w-72 max-w-full">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              value={url}
-              onChange={(event) => setUrl(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  handleAdd();
-                }
-              }}
-              className="rounded-r-none pl-8"
-              placeholder="直播间地址"
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
+              className="pl-8"
+              placeholder="搜索主播 / 房间 / 直播间 URL"
+              aria-label="搜索监听目标"
             />
           </div>
-          <Button
-            className="rounded-l-none"
-            disabled={submitting}
-            onClick={handleAdd}
-          >
-            {submitting ? <Loader2 className="animate-spin" /> : <Plus />}
-            添加监听
-          </Button>
         </div>
         <DataTable
           columns={columns}

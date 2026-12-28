@@ -1,6 +1,6 @@
 services:
   recgram:
-    image: ghcr.io/yeqingky/recgram:v0.1.1
+    image: ghcr.io/yeqingky/recgram:v0.1.2
     container_name: recgram
     restart: unless-stopped
     ports:

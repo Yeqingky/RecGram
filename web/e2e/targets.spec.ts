@@ -41,6 +41,17 @@ test('监听目标添加、启停、配置与删除', async ({ page }) => {
   await expect(row.getByText('自定义M3U8')).toBeVisible();
   await expect(row.getByText('未开播')).toBeVisible({ timeout: 12_000 });
 
+  const searchInput = page.getByPlaceholder('搜索主播 / 房间 / 直播间 URL');
+  await expect(searchInput).toBeVisible();
+  await expect(page.getByRole('button', { name: '平台' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '状态' })).toBeVisible();
+  await searchInput.fill('no-match-target');
+  await expect(row).toHaveCount(0);
+  await searchInput.fill('e2e.m3u8');
+  await expect(row).toBeVisible();
+  await page.getByRole('button', { name: '平台' }).click();
+  await expect(row).toBeVisible();
+
   await row.getByRole('button', { name: '停用监听' }).click();
   await expect(row.getByText('已暂停')).toBeVisible();
   await row.getByRole('button', { name: '启用监听' }).click();

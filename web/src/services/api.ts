@@ -72,6 +72,30 @@ export interface TelegramAccountPayload {
 
 export type TargetDisplayMode = 'name' | 'id';
 export type ConvertFailureAction = 'send_original' | 'fail';
+export type TargetSortKey = 'platform' | 'status';
+export type SortDirection = 'asc' | 'desc';
+
+export interface TargetQuery {
+  search?: string;
+  sort_by?: TargetSortKey;
+  sort_order?: SortDirection;
+}
+
+export function targetQueryString(query?: TargetQuery): string {
+  if (!query) {
+    return '';
+  }
+  const params = new URLSearchParams();
+  if (query.search) {
+    params.set('search', query.search);
+  }
+  if (query.sort_by) {
+    params.set('sort_by', query.sort_by);
+    params.set('sort_order', query.sort_order ?? 'asc');
+  }
+  const value = params.toString();
+  return value ? `?${value}` : '';
+}
 
 export interface CustomVariable {
   key: string;
@@ -208,7 +232,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
-  listTargets: () => request<Target[]>('/api/targets'),
+  listTargets: (query?: TargetQuery) =>
+    request<Target[]>(`/api/targets${targetQueryString(query)}`),
   addTarget: (url: string) =>
     request<Target>('/api/targets', {
       method: 'POST',

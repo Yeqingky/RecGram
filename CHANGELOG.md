@@ -1,11 +1,13 @@
 # Changelog
 
-## v0.1.2-rc.1
+## v0.1.2
 
 - 设置页 FFmpeg 配置新增"转码失败处理"选项 (`convert_failure_action`): 支持"发送源文件" (默认) 与"失败"; 转为 MP4 失败时按设置发送原始分片或标记转码任务与录制记录失败.
 - 转码队列最右侧新增操作列, 失败的转码任务支持重试: 复用当前转码任务行重置为排队中, 清除旧转码输出并重新进入转码流程.
 - 转码队列与发送队列的进行中任务支持暂停: 取消当前 FFmpeg 转码或 Telegram 上传, 任务状态变为黄色"已暂停"并持久化, 转码临时文件清理且已发送文件状态保留.
 - 已暂停的转码与发送任务支持运行和删除, 失败、已完成与未发送的历史任务支持删除; 新增 `POST /api/queue-tasks/:id/pause`、`POST /api/queue-tasks/:id/resume`、`POST /api/queue-tasks/:id/retry` 与 `DELETE /api/queue-tasks/:id` 接口.
+- 监听目标页面新增搜索框与平台/状态排序, 搜索匹配主播、房间与直播间地址; 搜索和排序通过服务端 `GET /api/targets` 与 `GET /api/events/targets` 的 `search`、`sort_by`、`sort_order` 参数在全部监听目标上过滤排序, 不受当前分页限制.
+- 任务队列与发送目标弹窗操作列按钮统一仅显示图标, 悬停时通过提示浮层显示对应文字.
 
 ## v0.1.1
 

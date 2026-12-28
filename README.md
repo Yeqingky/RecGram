@@ -73,7 +73,7 @@ docker compose logs recgram
 docker run -d --name recgram \
   -p 8080:8080 \
   -v recgram-data:/data \
-  ghcr.io/yeqingky/recgram:v0.1.1
+  ghcr.io/yeqingky/recgram:v0.1.2
 ```
 
 ### 构建

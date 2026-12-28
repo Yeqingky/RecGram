@@ -4,6 +4,11 @@ import PageHeader from '@/components/PageHeader';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
+import {
   api,
   type QueueKey,
   type QueueSection,
@@ -289,48 +294,74 @@ export default function TaskQueuePage() {
     const buttons = [];
     if (item.state === 'active') {
       buttons.push(
-        <Button
-          key="pause"
-          variant="ghost"
-          size="sm"
-          disabled={busy !== null}
-          onClick={() => void handlePause(item)}
-        >
-          {busy === 'pause' ? <Loader2 className="animate-spin" /> : <Pause />}
-          暂停
-        </Button>,
+        <Tooltip key="pause">
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={busy !== null}
+                onClick={() => void handlePause(item)}
+                aria-label="暂停"
+              >
+                {busy === 'pause' ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Pause />
+                )}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>暂停</TooltipContent>
+        </Tooltip>,
       );
     }
     if (item.status === 'paused') {
       buttons.push(
-        <Button
-          key="resume"
-          variant="ghost"
-          size="sm"
-          disabled={busy !== null}
-          onClick={() => void handleResume(item)}
-        >
-          {busy === 'resume' ? <Loader2 className="animate-spin" /> : <Play />}
-          运行
-        </Button>,
+        <Tooltip key="resume">
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={busy !== null}
+                onClick={() => void handleResume(item)}
+                aria-label="运行"
+              >
+                {busy === 'resume' ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Play />
+                )}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>运行</TooltipContent>
+        </Tooltip>,
       );
     }
     if (item.state === 'history' && item.retryable) {
       buttons.push(
-        <Button
-          key="retry"
-          variant="ghost"
-          size="sm"
-          disabled={busy !== null}
-          onClick={() => void handleRetry(item)}
-        >
-          {busy === 'retry' ? (
-            <Loader2 className="animate-spin" />
-          ) : (
-            <RotateCcw />
-          )}
-          重试
-        </Button>,
+        <Tooltip key="retry">
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={busy !== null}
+                onClick={() => void handleRetry(item)}
+                aria-label="重试"
+              >
+                {busy === 'retry' ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <RotateCcw />
+                )}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>重试</TooltipContent>
+        </Tooltip>,
       );
     }
     const deletable =
@@ -339,27 +370,33 @@ export default function TaskQueuePage() {
         ['failed', 'completed', 'sent', 'skipped'].includes(item.status));
     if (deletable) {
       buttons.push(
-        <ConfirmDialog
-          key="delete"
-          title="删除任务"
-          description="删除后无法恢复."
-          confirmLabel="删除"
-          onConfirm={() => handleDelete(item)}
-        >
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busy !== null}
-            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-          >
-            {busy === 'delete' ? (
-              <Loader2 className="animate-spin" />
-            ) : (
-              <Trash2 />
-            )}
-            删除
-          </Button>
-        </ConfirmDialog>,
+        <Tooltip key="delete">
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <ConfirmDialog
+                title="删除任务"
+                description="删除后无法恢复."
+                confirmLabel="删除"
+                onConfirm={() => handleDelete(item)}
+              >
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={busy !== null}
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  aria-label="删除"
+                >
+                  {busy === 'delete' ? (
+                    <Loader2 className="animate-spin" />
+                  ) : (
+                    <Trash2 />
+                  )}
+                </Button>
+              </ConfirmDialog>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>删除</TooltipContent>
+        </Tooltip>,
       );
     }
     if (buttons.length === 0) {
@@ -439,7 +476,7 @@ export default function TaskQueuePage() {
           {
             key: 'actions',
             title: '操作',
-            className: 'w-[180px]',
+            className: 'w-[120px]',
             render: (item: QueueTaskItem) => renderActions(item),
           },
         ]
