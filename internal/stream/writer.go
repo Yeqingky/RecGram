@@ -63,6 +63,20 @@ func (w *rollingFile) openNew() error {
 	return nil
 }
 
+func (w *rollingFile) truncateCurrent() error {
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	if err := w.file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	w.size = 0
+	return nil
+}
+
 func (w *rollingFile) write(data []byte) error {
 	if w.file == nil {
 		return os.ErrClosed

@@ -71,14 +71,13 @@ func recordFLV(ctx context.Context, source Source, basePath string, partSizeLimi
 	if err := writer.openNew(); err != nil {
 		return nil, err
 	}
-	if err := writer.write(fileHeader); err != nil {
-		return writer.Paths(), err
-	}
-
 	parser := &flvParser{
 		input:      input,
 		writer:     writer,
 		fileHeader: fileHeader,
+	}
+	if err := parser.writePartHeader(); err != nil {
+		return writer.Paths(), err
 	}
 	err = parser.parse(ctx)
 	if err != nil && ctx.Err() != nil {
@@ -91,13 +90,50 @@ func recordFLV(ctx context.Context, source Source, basePath string, partSizeLimi
 }
 
 type flvParser struct {
-	input          *bufio.Reader
-	writer         *rollingFile
-	fileHeader     []byte
-	metaTag        []byte
-	videoSeqTag    []byte
-	audioSeqTag    []byte
-	avcHeaderCount uint8
+	input        *bufio.Reader
+	writer       *rollingFile
+	fileHeader   []byte
+	metaTag      []byte
+	videoSeqTag  []byte
+	videoConfig  []byte
+	audioSeqTag  []byte
+	partHasVideo bool
+}
+
+func (p *flvParser) writePartHeader() error {
+	for _, part := range [][]byte{p.fileHeader, p.metaTag, p.audioSeqTag, p.videoSeqTag} {
+		if len(part) == 0 {
+			continue
+		}
+		if err := p.writer.write(part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *flvParser) rotatePart() error {
+	if err := p.writer.openNew(); err != nil {
+		return err
+	}
+	p.partHasVideo = false
+	return p.writePartHeader()
+}
+
+func (p *flvParser) resetCurrentPart() error {
+	if err := p.writer.truncateCurrent(); err != nil {
+		return err
+	}
+	p.partHasVideo = false
+	return p.writePartHeader()
+}
+
+func avcSequenceConfig(payload []byte) []byte {
+	start := 2
+	if len(payload) >= 5 {
+		start = 5
+	}
+	return payload[start:]
 }
 
 func (p *flvParser) parse(ctx context.Context) error {
@@ -132,6 +168,9 @@ func (p *flvParser) parseTag() error {
 	wire = append(wire, trailer...)
 
 	isKeyframe := false
+	isVideoFrame := false
+	writeWire := true
+	videoConfigChanged := false
 	switch tagType {
 	case audioTag:
 		if length < 1 {
@@ -144,24 +183,36 @@ func (p *flvParser) parseTag() error {
 		if length < 1 {
 			return fmt.Errorf("视频标签长度无效: %d", length)
 		}
-		isKeyframe = payload[0]>>4 == 1
+		isKeyframe = false
 		codecID := payload[0] & 0x0f
 		if codecID == 7 {
 			if length < 2 {
 				return fmt.Errorf("视频标签长度无效: %d", length)
 			}
 			packetType := payload[1]
-			if packetType == 1 {
+			switch packetType {
+			case 1:
 				if length < 5 {
 					return fmt.Errorf("视频标签长度无效: %d", length)
 				}
-			} else if packetType == 0 {
-				p.avcHeaderCount++
-				if p.avcHeaderCount > 1 {
-					return errors.New("检测到新的 SPS/PPS 序列头")
+				isKeyframe = payload[0]>>4 == 1
+				isVideoFrame = true
+			case 0:
+				config := avcSequenceConfig(payload)
+				if p.videoConfig == nil {
+					p.videoConfig = append([]byte(nil), config...)
+					p.videoSeqTag = append([]byte(nil), wire...)
+				} else if bytes.Equal(p.videoConfig, config) {
+					writeWire = false
+				} else {
+					p.videoConfig = append([]byte(nil), config...)
+					p.videoSeqTag = append([]byte(nil), wire...)
+					videoConfigChanged = true
 				}
-				p.videoSeqTag = append([]byte(nil), wire...)
 			}
+		} else {
+			isKeyframe = payload[0]>>4 == 1
+			isVideoFrame = true
 		}
 	case scriptTag:
 		if p.metaTag == nil {
@@ -171,38 +222,45 @@ func (p *flvParser) parseTag() error {
 		return errUnknownTag
 	}
 
+	if !writeWire {
+		return nil
+	}
+	if videoConfigChanged {
+		if p.partHasVideo {
+			return p.rotatePart()
+		}
+		return p.resetCurrentPart()
+	}
 	rotate := p.writer.size+int64(len(wire)) > p.writer.limit
-	if isKeyframe && p.writer.size >= p.writer.limit-maxFLVTagSize {
+	if isKeyframe && p.writer.limit > maxFLVTagSize && p.writer.size >= p.writer.limit-maxFLVTagSize {
 		rotate = true
 	}
 	if rotate {
-		if err := p.writer.openNew(); err != nil {
-			return err
-		}
-		if err := p.writer.write(p.fileHeader); err != nil {
+		if err := p.rotatePart(); err != nil {
 			return err
 		}
 		included := false
-		for _, cached := range [][]byte{p.metaTag, p.videoSeqTag, p.audioSeqTag} {
-			if len(cached) == 0 {
-				continue
-			}
-			if err := p.writer.write(cached); err != nil {
-				return err
-			}
-			if bytes.Equal(cached, wire) {
+		for _, cached := range [][]byte{p.metaTag, p.audioSeqTag, p.videoSeqTag} {
+			if len(cached) > 0 && bytes.Equal(cached, wire) {
 				included = true
+				break
 			}
 		}
 		if !included {
 			if err := p.writer.write(wire); err != nil {
 				return err
 			}
+			if isVideoFrame {
+				p.partHasVideo = true
+			}
 		}
 		return nil
 	}
 	if err := p.writer.write(wire); err != nil {
 		return err
+	}
+	if isVideoFrame {
+		p.partHasVideo = true
 	}
 	return nil
 }
