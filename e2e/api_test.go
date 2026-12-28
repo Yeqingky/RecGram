@@ -26,6 +26,7 @@ func defaultSettingsPayload() map[string]any {
 		"monitor_interval_seconds":           30,
 		"send_target_display_mode":           "name",
 		"ffmpeg_path":                        "",
+		"convert_failure_action":             "send_original",
 		"auto_delete_original_after_convert": false,
 		"auto_delete_converted_after_send":   false,
 		"auto_delete_original_after_send":    false,
@@ -61,6 +62,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 		defaults.SingleFileSizePercent != 90 ||
 		defaults.MonitorIntervalSeconds != 30 ||
 		defaults.SendTargetDisplayMode != "name" ||
+		defaults.ConvertFailureAction != "send_original" ||
 		defaults.AutoDeleteOriginalAfterConvert ||
 		defaults.AutoDeleteConvertedAfterSend ||
 		defaults.AutoDeleteOriginalAfterSend {
@@ -79,6 +81,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 		{"单文件大小低于下限", map[string]any{"single_file_size_percent": 9}, "单文件大小百分比"},
 		{"单文件大小高于上限", map[string]any{"single_file_size_percent": 96}, "单文件大小百分比"},
 		{"监听间隔超限", map[string]any{"monitor_interval_seconds": 3601}, "监听间隔"},
+		{"转码失败处理无效", map[string]any{"convert_failure_action": "invalid"}, "转码失败处理"},
 		{"自动清理冲突", map[string]any{
 			"auto_delete_original_after_convert": true,
 			"auto_delete_original_after_send":    true,
@@ -127,6 +130,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 		"single_file_size_percent":           80,
 		"monitor_interval_seconds":           45,
 		"send_target_display_mode":           "id",
+		"convert_failure_action":             "fail",
 		"auto_delete_original_after_convert": true,
 		"auto_delete_converted_after_send":   true,
 		"auto_delete_original_after_send":    false,
@@ -141,6 +145,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 		updated.SingleFileSizePercent != 80 ||
 		updated.MonitorIntervalSeconds != 45 ||
 		updated.SendTargetDisplayMode != "id" ||
+		updated.ConvertFailureAction != "fail" ||
 		!updated.AutoDeleteOriginalAfterConvert ||
 		!updated.AutoDeleteConvertedAfterSend ||
 		updated.AutoDeleteOriginalAfterSend {
@@ -524,6 +529,90 @@ func TestTaskQueueRetryAndAssociations(t *testing.T) {
 		t.Fatalf("重试复用任务行异常: %+v", queued)
 	}
 	app.mustJSON(http.MethodPost, "/api/recordings/"+itoa(recID)+"/retry", map[string]any{"queue_task_id": sendID}, http.StatusBadRequest, nil)
+}
+
+func TestQueueTaskActions(t *testing.T) {
+	app := newTestApp(t)
+	now := time.Now().Unix()
+
+	insertTask := func(path, recordStatus, queue, status string, finishedAt int64) (int64, int64, int64) {
+		t.Helper()
+		recID, inserted, err := app.store.InsertRecording(store.Recording{
+			TargetURL: "https://example.com" + path,
+			FilePath:  path,
+			Status:    recordStatus,
+			CreatedAt: now,
+		})
+		if err != nil || !inserted {
+			t.Fatalf("插入测试录制记录失败: inserted=%v err=%v", inserted, err)
+		}
+		taskID, err := app.store.CreateQueueTask(store.QueueHistory{
+			Queue:       queue,
+			RecordingID: recID,
+			FileName:    filepath.Base(path),
+			Status:      status,
+			CreatedAt:   now,
+			FinishedAt:  finishedAt,
+		})
+		if err != nil {
+			t.Fatalf("创建测试队列任务失败: %v", err)
+		}
+		return recID, taskID, finishedAt
+	}
+
+	resumeRecID, resumeTaskID, _ := insertTask("/tmp/paused-convert.flv", "paused", "convert", "paused", 0)
+	var resumeResp struct {
+		Status string `json:"status"`
+	}
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/"+itoa(resumeTaskID)+"/resume", nil, http.StatusOK, &resumeResp)
+	if resumeResp.Status != "queued" {
+		t.Fatalf("运行暂停任务响应异常: %+v", resumeResp)
+	}
+	resumedTask, err := app.store.GetQueueTask(resumeTaskID)
+	if err != nil || resumedTask.Status != "queued" || resumedTask.FinishedAt != 0 {
+		t.Fatalf("运行后任务状态异常: %+v err=%v", resumedTask, err)
+	}
+	resumedRec, err := app.store.GetRecording(resumeRecID)
+	if err != nil || resumedRec.Status != "pending" {
+		t.Fatalf("运行后录制状态异常: %+v err=%v", resumedRec, err)
+	}
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/"+itoa(resumeTaskID)+"/resume", nil, http.StatusBadRequest, nil)
+
+	retryRecID, retryTaskID, _ := insertTask("/tmp/retry-convert.flv", "failed", "convert", "failed", now+10)
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/"+itoa(retryTaskID)+"/retry", nil, http.StatusOK, &resumeResp)
+	retriedTask, err := app.store.GetQueueTask(retryTaskID)
+	if err != nil || retriedTask.Status != "queued" || retriedTask.FinishedAt != 0 {
+		t.Fatalf("重试后转码任务异常: %+v err=%v", retriedTask, err)
+	}
+	retriedRec, err := app.store.GetRecording(retryRecID)
+	if err != nil || retriedRec.Status != "pending" {
+		t.Fatalf("重试后录制状态异常: %+v err=%v", retriedRec, err)
+	}
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/"+itoa(retryTaskID)+"/retry", nil, http.StatusBadRequest, nil)
+
+	pauseRecID, pauseTaskID, _ := insertTask("/tmp/delete-paused.flv", "paused", "convert", "paused", 0)
+	app.mustJSON(http.MethodDelete, "/api/queue-tasks/"+itoa(pauseTaskID), nil, http.StatusNoContent, nil)
+	if _, err := app.store.GetQueueTask(pauseTaskID); err == nil {
+		t.Fatal("删除后暂停任务仍存在")
+	}
+	deletedRec, err := app.store.GetRecording(pauseRecID)
+	if err != nil || deletedRec.Status != "failed" || deletedRec.Error != "任务已删除" {
+		t.Fatalf("删除暂停任务后录制状态异常: %+v err=%v", deletedRec, err)
+	}
+
+	_, sentTaskID, _ := insertTask("/tmp/delete-sent.flv", "sent", "send", "sent", now+20)
+	app.mustJSON(http.MethodDelete, "/api/queue-tasks/"+itoa(sentTaskID), nil, http.StatusNoContent, nil)
+	if _, err := app.store.GetQueueTask(sentTaskID); err == nil {
+		t.Fatal("删除后发送历史任务仍存在")
+	}
+	_, failedTaskID, _ := insertTask("/tmp/delete-failed.flv", "failed", "convert", "failed", now+30)
+	app.mustJSON(http.MethodDelete, "/api/queue-tasks/"+itoa(failedTaskID), nil, http.StatusNoContent, nil)
+
+	_, activeTaskID, _ := insertTask("/tmp/delete-active.flv", "converting", "convert", "converting", 0)
+	app.mustJSON(http.MethodDelete, "/api/queue-tasks/"+itoa(activeTaskID), nil, http.StatusBadRequest, nil)
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/"+itoa(activeTaskID)+"/pause", nil, http.StatusBadRequest, nil)
+	app.mustJSON(http.MethodPost, "/api/queue-tasks/999999/pause", nil, http.StatusNotFound, nil)
+	app.mustJSON(http.MethodDelete, "/api/queue-tasks/999999", nil, http.StatusNotFound, nil)
 }
 
 func TestTaskQueueAndTargetsSSE(t *testing.T) {

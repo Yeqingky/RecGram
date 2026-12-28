@@ -71,6 +71,7 @@ export interface TelegramAccountPayload {
 }
 
 export type TargetDisplayMode = 'name' | 'id';
+export type ConvertFailureAction = 'send_original' | 'fail';
 
 export interface CustomVariable {
   key: string;
@@ -87,6 +88,7 @@ export interface Settings {
   monitor_interval_seconds: number;
   send_target_display_mode: TargetDisplayMode;
   ffmpeg_path: string;
+  convert_failure_action: ConvertFailureAction;
   auto_delete_original_after_convert: boolean;
   auto_delete_converted_after_send: boolean;
   auto_delete_original_after_send: boolean;
@@ -246,6 +248,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ queue_task_id: queueTaskId }),
     }),
+  pauseQueueTask: (id: number) =>
+    request<{ status: string }>(`/api/queue-tasks/${id}/pause`, {
+      method: 'POST',
+    }),
+  resumeQueueTask: (id: number) =>
+    request<{ status: string }>(`/api/queue-tasks/${id}/resume`, {
+      method: 'POST',
+    }),
+  retryQueueTask: (id: number) =>
+    request<{ status: string }>(`/api/queue-tasks/${id}/retry`, {
+      method: 'POST',
+    }),
+  deleteQueueTask: (id: number) =>
+    request<void>(`/api/queue-tasks/${id}`, { method: 'DELETE' }),
   getSettings: () => request<Settings>('/api/settings'),
   updateSettings: (payload: {
     max_recording_concurrency: number;
@@ -257,6 +273,7 @@ export const api = {
     monitor_interval_seconds: number;
     send_target_display_mode: TargetDisplayMode;
     ffmpeg_path: string;
+    convert_failure_action: ConvertFailureAction;
     auto_delete_original_after_convert: boolean;
     auto_delete_converted_after_send: boolean;
     auto_delete_original_after_send: boolean;

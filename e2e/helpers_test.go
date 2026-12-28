@@ -225,6 +225,7 @@ type settingsResponse struct {
 	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
 	SendTargetDisplayMode          string `json:"send_target_display_mode"`
 	FFmpegPath                     string `json:"ffmpeg_path"`
+	ConvertFailureAction           string `json:"convert_failure_action"`
 	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
 	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
 	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`

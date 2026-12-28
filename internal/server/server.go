@@ -50,8 +50,8 @@ type Server struct {
 	queueSyncMu              sync.Mutex
 
 	taskMu         sync.Mutex
-	convertTasks   map[int64]activeTask
-	sendTasks      map[int64]activeTask
+	convertTasks   map[int64]*activeTask
+	sendTasks      map[int64]*activeTask
 	sendProgress   map[int64]queueSendProgressDTO
 	convertBlocked map[int64]time.Time
 }
@@ -59,7 +59,11 @@ type Server struct {
 type activeTask struct {
 	recording store.Recording
 	taskRowID int64
+	cancel    context.CancelFunc
+	paused    bool
 }
+
+var errTaskNotActive = errors.New("任务未在运行")
 
 // New 创建后端服务.
 func New(parent context.Context, st *store.Store, dataDir string, interval time.Duration) (*Server, error) {
@@ -75,8 +79,8 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		queueWake:      make(chan struct{}, 1),
 		targetBroker:   newSSEBroker(),
 		queueBroker:    newSSEBroker(),
-		convertTasks:   make(map[int64]activeTask),
-		sendTasks:      make(map[int64]activeTask),
+		convertTasks:   make(map[int64]*activeTask),
+		sendTasks:      make(map[int64]*activeTask),
 		sendProgress:   make(map[int64]queueSendProgressDTO),
 		convertBlocked: make(map[int64]time.Time),
 	}
@@ -604,16 +608,31 @@ func (s *Server) syncRecordingQueueTasks() error {
 
 const convertRetryDelay = 30 * time.Second
 
-func (s *Server) addConvertTask(rec store.Recording, taskRowID int64) {
+func (s *Server) addConvertTask(rec store.Recording, taskRowID int64, cancel context.CancelFunc) *activeTask {
+	task := &activeTask{recording: rec, taskRowID: taskRowID, cancel: cancel}
 	s.taskMu.Lock()
-	s.convertTasks[rec.ID] = activeTask{recording: rec, taskRowID: taskRowID}
+	s.convertTasks[rec.ID] = task
+	s.taskMu.Unlock()
+	return task
+}
+
+func (s *Server) removeConvertTask(id int64, task *activeTask) {
+	s.taskMu.Lock()
+	if current, ok := s.convertTasks[id]; ok && (task == nil || current == task) {
+		delete(s.convertTasks, id)
+	}
 	s.taskMu.Unlock()
 }
 
-func (s *Server) removeConvertTask(id int64) {
+func (s *Server) claimConvertTask(id int64, task *activeTask) bool {
 	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	current, ok := s.convertTasks[id]
+	if !ok || current != task || task.paused {
+		return false
+	}
 	delete(s.convertTasks, id)
-	s.taskMu.Unlock()
+	return true
 }
 
 func (s *Server) convertTaskCount() int {
@@ -622,22 +641,101 @@ func (s *Server) convertTaskCount() int {
 	return len(s.convertTasks)
 }
 
-func (s *Server) addSendTask(rec store.Recording, taskRowID int64) {
+func (s *Server) addSendTask(rec store.Recording, taskRowID int64, cancel context.CancelFunc) *activeTask {
+	task := &activeTask{recording: rec, taskRowID: taskRowID, cancel: cancel}
 	s.taskMu.Lock()
-	s.sendTasks[rec.ID] = activeTask{recording: rec, taskRowID: taskRowID}
+	s.sendTasks[rec.ID] = task
+	s.taskMu.Unlock()
+	return task
+}
+
+func (s *Server) removeSendTask(id int64, task *activeTask) {
+	s.taskMu.Lock()
+	if current, ok := s.sendTasks[id]; ok && (task == nil || current == task) {
+		delete(s.sendTasks, id)
+	}
 	s.taskMu.Unlock()
 }
 
-func (s *Server) removeSendTask(id int64) {
+func (s *Server) claimSendTask(id int64, task *activeTask) bool {
 	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	current, ok := s.sendTasks[id]
+	if !ok || current != task || task.paused {
+		return false
+	}
 	delete(s.sendTasks, id)
-	s.taskMu.Unlock()
+	return true
 }
 
 func (s *Server) sendTaskCount() int {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	return len(s.sendTasks)
+}
+
+func (s *Server) taskPaused(task *activeTask) bool {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	return task.paused
+}
+
+func (s *Server) hasActiveTask(recordingID int64) bool {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	if _, ok := s.convertTasks[recordingID]; ok {
+		return true
+	}
+	_, ok := s.sendTasks[recordingID]
+	return ok
+}
+
+func (s *Server) pauseConvertTask(taskRowID int64) error {
+	s.taskMu.Lock()
+	var recID int64
+	var target *activeTask
+	for id, task := range s.convertTasks {
+		if task.taskRowID == taskRowID {
+			recID = id
+			target = task
+			break
+		}
+	}
+	if target == nil || target.paused {
+		s.taskMu.Unlock()
+		return errTaskNotActive
+	}
+	target.paused = true
+	cancel := target.cancel
+	s.taskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return s.st.PauseQueueTask("convert", taskRowID, recID)
+}
+
+func (s *Server) pauseSendTask(taskRowID int64) error {
+	s.taskMu.Lock()
+	var recID int64
+	var target *activeTask
+	for id, task := range s.sendTasks {
+		if task.taskRowID == taskRowID {
+			recID = id
+			target = task
+			break
+		}
+	}
+	if target == nil || target.paused {
+		s.taskMu.Unlock()
+		return errTaskNotActive
+	}
+	target.paused = true
+	cancel := target.cancel
+	s.taskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return s.st.PauseQueueTask("send", taskRowID, recID)
 }
 
 func (s *Server) setSendProgress(taskRowID int64, progress queueSendProgressDTO) {
@@ -662,10 +760,13 @@ func (s *Server) getSendProgress(taskRowID int64) (queueSendProgressDTO, bool) {
 	return progress, ok
 }
 
-func (s *Server) clearSendProgress(taskRowID int64) {
+func (s *Server) clearSendProgress(taskRowID, recordingID int64, task *activeTask) {
 	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	if current, ok := s.sendTasks[recordingID]; ok && current != task {
+		return
+	}
 	delete(s.sendProgress, taskRowID)
-	s.taskMu.Unlock()
 }
 
 func (s *Server) convertBlockedUntil(id int64) (time.Time, bool) {
@@ -779,30 +880,48 @@ func (s *Server) convertLoop() {
 				log.Printf("更新转码队列任务失败: %v", err)
 			}
 			rec.Status = "converting"
-			s.addConvertTask(rec, taskRowID)
+			taskCtx, cancel := context.WithCancel(s.ctx)
+			task := s.addConvertTask(rec, taskRowID, cancel)
 			s.clearConvertBlocked(rec.ID)
 			s.triggerQueueUpdate()
 			s.wg.Add(1)
-			go s.runConvertTask(rec, taskRowID, taskSettings)
+			go s.runConvertTask(taskCtx, rec, taskRowID, taskSettings, task)
 		}
 	}
 }
 
-func (s *Server) runConvertTask(rec store.Recording, taskRowID int64, settings store.Settings) {
+func (s *Server) runConvertTask(taskCtx context.Context, rec store.Recording, taskRowID int64, settings store.Settings, task *activeTask) {
 	defer s.wg.Done()
 	defer func() {
-		s.removeConvertTask(rec.ID)
+		s.removeConvertTask(rec.ID, task)
 		s.triggerConvert()
 	}()
-	outputs, converted, err := s.convertRecording(rec, settings)
+	outputs, converted, err := s.convertRecording(taskCtx, rec, settings)
 	finishedAt := time.Now().Unix()
-	if s.ctx.Err() != nil {
+	if taskCtx.Err() != nil || s.taskPaused(task) {
 		removeOutputs(outputs)
-		_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
-		_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
+		if s.ctx.Err() != nil && !s.taskPaused(task) {
+			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
+			_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
+		}
+		return
+	}
+	if !s.claimConvertTask(rec.ID, task) {
+		removeOutputs(outputs)
 		return
 	}
 	if err != nil {
+		log.Printf("转为 MP4 失败: %s: %v", rec.FileName, err)
+		if store.NormalizeConvertFailureAction(settings.ConvertFailureAction) == store.ConvertFailureFail {
+			message := fmt.Sprintf("转为 MP4 失败: %v", err)
+			if updateErr := s.st.UpdateRecordingStatus(rec.ID, "failed", err.Error(), 0); updateErr != nil {
+				log.Printf("更新录制失败状态失败: %v", updateErr)
+			}
+			if updateErr := s.st.UpdateQueueTask(taskRowID, "failed", message, finishedAt); updateErr != nil {
+				log.Printf("更新转码队列任务失败: %v", updateErr)
+			}
+			return
+		}
 		log.Printf("转为 MP4 失败, 发送原始分片: %s: %v", rec.FileName, err)
 	}
 	var saveErr error
@@ -853,12 +972,12 @@ func (s *Server) runConvertTask(rec store.Recording, taskRowID int64, settings s
 	s.triggerSend()
 }
 
-func (s *Server) convertRecording(rec store.Recording, settings store.Settings) ([]store.RecordingOutput, bool, error) {
+func (s *Server) convertRecording(ctx context.Context, rec store.Recording, settings store.Settings) ([]store.RecordingOutput, bool, error) {
 	files := rec.Files
 	if len(files) == 0 && rec.FilePath != "" {
 		files = []store.RecordingFile{{Path: rec.FilePath, Size: rec.FileSize}}
 	}
-	ffmpegPath, err := ffmpeg.Resolve(s.ctx, settings.FFmpegPath)
+	ffmpegPath, err := ffmpeg.Resolve(ctx, settings.FFmpegPath)
 	if err != nil {
 		if errors.Is(err, ffmpeg.ErrNotFound) {
 			return originalOutputs(files), false, nil
@@ -896,7 +1015,7 @@ func (s *Server) convertRecording(rec store.Recording, settings store.Settings) 
 			removeOutputs(outputs)
 			return originalOutputs(files), false, fmt.Errorf("创建转码临时文件失败: %w", err)
 		}
-		if err := ffmpeg.ConcatToMP4(s.ctx, ffmpegPath, inputPaths, tempPath); err != nil {
+		if err := ffmpeg.ConcatToMP4(ctx, ffmpegPath, inputPaths, tempPath); err != nil {
 			_ = os.Remove(tempPath)
 			removeOutputs(outputs)
 			return originalOutputs(files), false, err
@@ -1093,27 +1212,34 @@ func (s *Server) sendLoop() {
 				log.Printf("更新发送队列任务失败: %v", err)
 			}
 			rec.Status = "uploading"
-			s.addSendTask(rec, taskRowID)
+			taskCtx, cancel := context.WithCancel(s.ctx)
+			task := s.addSendTask(rec, taskRowID, cancel)
 			s.triggerQueueUpdate()
 			s.wg.Add(1)
-			go s.runSendTask(rec, taskRowID, taskSettings)
+			go s.runSendTask(taskCtx, rec, taskRowID, taskSettings, task)
 		}
 	}
 }
 
-func (s *Server) runSendTask(rec store.Recording, taskRowID int64, settings store.Settings) {
+func (s *Server) runSendTask(taskCtx context.Context, rec store.Recording, taskRowID int64, settings store.Settings, task *activeTask) {
 	defer s.wg.Done()
 	defer func() {
-		s.removeSendTask(rec.ID)
+		s.removeSendTask(rec.ID, task)
 		s.triggerSend()
 	}()
-	defer s.clearSendProgress(taskRowID)
-	if err := s.sendRecording(s.ctx, rec, settings, taskRowID); err != nil {
-		if s.ctx.Err() != nil {
+	defer s.clearSendProgress(taskRowID, rec.ID, task)
+	err := s.sendRecording(taskCtx, rec, settings, taskRowID)
+	if taskCtx.Err() != nil || s.taskPaused(task) {
+		if s.ctx.Err() != nil && !s.taskPaused(task) {
 			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
 			_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
-			return
 		}
+		return
+	}
+	if !s.claimSendTask(rec.ID, task) {
+		return
+	}
+	if err != nil {
 		if updateErr := s.st.UpdateRecordingStatus(rec.ID, "failed", err.Error(), 0); updateErr != nil {
 			log.Printf("更新发送失败状态失败: %v", updateErr)
 		}

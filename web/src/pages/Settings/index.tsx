@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/tooltip';
 import {
   api,
+  type ConvertFailureAction,
   type CustomVariable,
   type Settings,
   type TargetDisplayMode,
@@ -37,6 +38,7 @@ interface SettingsFormValues {
   monitor_interval_seconds: number;
   send_target_display_mode: TargetDisplayMode;
   ffmpeg_path: string;
+  convert_failure_action: ConvertFailureAction;
   auto_delete_original_after_convert: boolean;
   auto_delete_converted_after_send: boolean;
   auto_delete_original_after_send: boolean;
@@ -125,6 +127,7 @@ export default function SettingsPage() {
       monitor_interval_seconds: 30,
       send_target_display_mode: 'name',
       ffmpeg_path: '',
+      convert_failure_action: 'send_original',
       auto_delete_original_after_convert: false,
       auto_delete_converted_after_send: false,
       auto_delete_original_after_send: false,
@@ -157,6 +160,7 @@ export default function SettingsPage() {
         monitor_interval_seconds: data.monitor_interval_seconds,
         send_target_display_mode: data.send_target_display_mode,
         ffmpeg_path: data.ffmpeg_path,
+        convert_failure_action: data.convert_failure_action ?? 'send_original',
         auto_delete_original_after_convert:
           data.auto_delete_original_after_convert,
         auto_delete_converted_after_send: data.auto_delete_converted_after_send,
@@ -191,6 +195,8 @@ export default function SettingsPage() {
         monitor_interval_seconds: settings?.monitor_interval_seconds ?? 30,
         send_target_display_mode: values.send_target_display_mode ?? 'name',
         ffmpeg_path: settings?.ffmpeg_path ?? '',
+        convert_failure_action:
+          settings?.convert_failure_action ?? 'send_original',
         auto_delete_original_after_convert:
           settings?.auto_delete_original_after_convert ?? false,
         auto_delete_converted_after_send:
@@ -264,6 +270,8 @@ export default function SettingsPage() {
         monitor_interval_seconds: settings?.monitor_interval_seconds ?? 30,
         send_target_display_mode: settings?.send_target_display_mode ?? 'name',
         ffmpeg_path: ffmpegMode === 'manual' ? (values.ffmpeg_path ?? '') : '',
+        convert_failure_action:
+          values.convert_failure_action ?? 'send_original',
         auto_delete_original_after_convert:
           settings?.auto_delete_original_after_convert ?? false,
         auto_delete_converted_after_send:
@@ -295,6 +303,7 @@ export default function SettingsPage() {
       form.setValue('monitor_interval_seconds', data.monitor_interval_seconds);
       form.setValue('send_target_display_mode', data.send_target_display_mode);
       form.setValue('ffmpeg_path', data.ffmpeg_path);
+      form.setValue('convert_failure_action', data.convert_failure_action);
       form.setValue(
         'auto_delete_original_after_convert',
         data.auto_delete_original_after_convert,
@@ -331,6 +340,8 @@ export default function SettingsPage() {
         ),
         send_target_display_mode: settings?.send_target_display_mode ?? 'name',
         ffmpeg_path: settings?.ffmpeg_path ?? '',
+        convert_failure_action:
+          settings?.convert_failure_action ?? 'send_original',
         auto_delete_original_after_convert: Boolean(
           values.auto_delete_original_after_convert,
         ),
@@ -567,6 +578,19 @@ export default function SettingsPage() {
                           >
                             <option value="auto">自动检测</option>
                             <option value="manual">手动配置</option>
+                          </select>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <Label htmlFor="convert-failure-action">
+                            转码失败处理
+                          </Label>
+                          <select
+                            id="convert-failure-action"
+                            className={selectClassName}
+                            {...form.register('convert_failure_action')}
+                          >
+                            <option value="send_original">发送源文件</option>
+                            <option value="fail">失败</option>
                           </select>
                         </div>
                       </div>

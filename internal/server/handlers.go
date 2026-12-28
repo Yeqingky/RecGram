@@ -79,6 +79,7 @@ type settingsDTO struct {
 	MonitorIntervalSeconds         int                    `json:"monitor_interval_seconds"`
 	SendTargetDisplayMode          string                 `json:"send_target_display_mode"`
 	FFmpegPath                     string                 `json:"ffmpeg_path"`
+	ConvertFailureAction           string                 `json:"convert_failure_action"`
 	AutoDeleteOriginalAfterConvert bool                   `json:"auto_delete_original_after_convert"`
 	AutoDeleteConvertedAfterSend   bool                   `json:"auto_delete_converted_after_send"`
 	AutoDeleteOriginalAfterSend    bool                   `json:"auto_delete_original_after_send"`
@@ -158,6 +159,10 @@ func (s *Server) setupRouter() {
 	protected.PUT("/targets/:id/config", s.updateTargetConfig)
 	protected.DELETE("/targets/:id", s.deleteTarget)
 	protected.POST("/recordings/:id/retry", s.retryRecording)
+	protected.POST("/queue-tasks/:id/pause", s.pauseQueueTask)
+	protected.POST("/queue-tasks/:id/resume", s.resumeQueueTask)
+	protected.POST("/queue-tasks/:id/retry", s.retryQueueTask)
+	protected.DELETE("/queue-tasks/:id", s.deleteQueueTask)
 	protected.GET("/task-queue", s.getTaskQueue)
 	protected.GET("/task-queue/:code", s.getTaskAssociation)
 	protected.GET("/settings", s.getSettings)
@@ -475,6 +480,145 @@ func (s *Server) retryRecording(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "pending"})
 }
 
+func (s *Server) queueTaskByID(c *gin.Context) (store.QueueHistory, bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("任务 ID 无效"))
+		return store.QueueHistory{}, false
+	}
+	task, err := s.st.GetQueueTask(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("任务不存在"))
+			return store.QueueHistory{}, false
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return store.QueueHistory{}, false
+	}
+	return task, true
+}
+
+func (s *Server) pauseQueueTask(c *gin.Context) {
+	task, ok := s.queueTaskByID(c)
+	if !ok {
+		return
+	}
+	if task.FinishedAt != 0 || (task.Queue != "convert" && task.Queue != "send") {
+		writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持暂停"))
+		return
+	}
+	var err error
+	switch task.Queue {
+	case "convert":
+		if task.Status != "converting" {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持暂停"))
+			return
+		}
+		err = s.pauseConvertTask(task.ID)
+	case "send":
+		if task.Status != "uploading" {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持暂停"))
+			return
+		}
+		err = s.pauseSendTask(task.ID)
+	}
+	if err != nil {
+		if errors.Is(err, errTaskNotActive) {
+			writeError(c, http.StatusBadRequest, errors.New("任务未在运行"))
+			return
+		}
+		if errors.Is(err, store.ErrQueueTaskNotActionable) {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持暂停"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerQueueUpdate()
+	c.JSON(http.StatusOK, gin.H{"status": "paused"})
+}
+
+func (s *Server) resumeQueueTask(c *gin.Context) {
+	task, ok := s.queueTaskByID(c)
+	if !ok {
+		return
+	}
+	if task.FinishedAt != 0 || task.Status != "paused" || (task.Queue != "convert" && task.Queue != "send") {
+		writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持运行"))
+		return
+	}
+	if err := s.st.ResumeQueueTask(task.Queue, task.ID, task.RecordingID); err != nil {
+		if errors.Is(err, store.ErrQueueTaskNotActionable) {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持运行"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	if task.Queue == "convert" {
+		s.triggerConvert()
+	} else {
+		s.triggerSend()
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "queued"})
+}
+
+func (s *Server) retryQueueTask(c *gin.Context) {
+	task, ok := s.queueTaskByID(c)
+	if !ok {
+		return
+	}
+	if task.Queue != "convert" || task.Status != "failed" || task.FinishedAt == 0 {
+		writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持重试"))
+		return
+	}
+	if s.hasActiveTask(task.RecordingID) {
+		writeError(c, http.StatusBadRequest, errors.New("关联任务正在运行"))
+		return
+	}
+	recordingID, err := s.st.RetryConvertTask(task.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrQueueTaskNotActionable) {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持重试"))
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusBadRequest, errors.New("录制记录不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	s.clearConvertBlocked(recordingID)
+	s.triggerConvert()
+	c.JSON(http.StatusOK, gin.H{"status": "queued"})
+}
+
+func (s *Server) deleteQueueTask(c *gin.Context) {
+	task, ok := s.queueTaskByID(c)
+	if !ok {
+		return
+	}
+	if task.Queue != "convert" && task.Queue != "send" {
+		writeError(c, http.StatusBadRequest, errors.New("当前任务不支持删除"))
+		return
+	}
+	if err := s.st.DeleteQueueTask(task.ID); err != nil {
+		if errors.Is(err, store.ErrQueueTaskNotActionable) {
+			writeError(c, http.StatusBadRequest, errors.New("当前任务状态不支持删除"))
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, errors.New("任务不存在"))
+			return
+		}
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerQueueUpdate()
+	c.Status(http.StatusNoContent)
+}
+
 func (s *Server) resolveUploadTarget(rec store.Recording) (int64, int64, string, error) {
 	target, err := s.st.GetTargetByURL(rec.TargetURL)
 	if err == nil && target.TelegramAccountID > 0 && target.TelegramTargetID > 0 {
@@ -509,6 +653,7 @@ func (s *Server) updateSettings(c *gin.Context) {
 		MonitorIntervalSeconds         int                     `json:"monitor_interval_seconds"`
 		SendTargetDisplayMode          string                  `json:"send_target_display_mode"`
 		FFmpegPath                     string                  `json:"ffmpeg_path"`
+		ConvertFailureAction           string                  `json:"convert_failure_action"`
 		AutoDeleteOriginalAfterConvert bool                    `json:"auto_delete_original_after_convert"`
 		AutoDeleteConvertedAfterSend   bool                    `json:"auto_delete_converted_after_send"`
 		AutoDeleteOriginalAfterSend    bool                    `json:"auto_delete_original_after_send"`
@@ -560,6 +705,14 @@ func (s *Server) updateSettings(c *gin.Context) {
 	if targetDisplayMode != "id" {
 		targetDisplayMode = "name"
 	}
+	convertFailureAction := strings.TrimSpace(req.ConvertFailureAction)
+	if convertFailureAction != "" &&
+		convertFailureAction != store.ConvertFailureSendOriginal &&
+		convertFailureAction != store.ConvertFailureFail {
+		writeError(c, http.StatusBadRequest, errors.New("转码失败处理无效"))
+		return
+	}
+	convertFailureAction = store.NormalizeConvertFailureAction(convertFailureAction)
 	if req.AutoDeleteOriginalAfterConvert && req.AutoDeleteOriginalAfterSend {
 		writeError(c, http.StatusBadRequest, errors.New("已开启转码完成后自动删除原始文件, 不能同时开启发送完成后自动删除原始文件"))
 		return
@@ -606,6 +759,7 @@ func (s *Server) updateSettings(c *gin.Context) {
 		MonitorIntervalSeconds:         monitorInterval,
 		SendTargetDisplayMode:          targetDisplayMode,
 		FFmpegPath:                     ffmpegPath,
+		ConvertFailureAction:           convertFailureAction,
 		AutoDeleteOriginalAfterConvert: req.AutoDeleteOriginalAfterConvert,
 		AutoDeleteConvertedAfterSend:   req.AutoDeleteConvertedAfterSend,
 		AutoDeleteOriginalAfterSend:    req.AutoDeleteOriginalAfterSend,
@@ -666,6 +820,7 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 		MonitorIntervalSeconds:         settings.MonitorIntervalSeconds,
 		SendTargetDisplayMode:          settings.SendTargetDisplayMode,
 		FFmpegPath:                     settings.FFmpegPath,
+		ConvertFailureAction:           store.NormalizeConvertFailureAction(settings.ConvertFailureAction),
 		AutoDeleteOriginalAfterConvert: settings.AutoDeleteOriginalAfterConvert,
 		AutoDeleteConvertedAfterSend:   settings.AutoDeleteConvertedAfterSend,
 		AutoDeleteOriginalAfterSend:    settings.AutoDeleteOriginalAfterSend,
@@ -926,6 +1081,11 @@ func (s *Server) queueTaskHistoryToDTO(task store.QueueHistory) queueTaskDTO {
 		(task.Status == "failed" || task.Status == "skipped") && task.RecordingID > 0 {
 		if rec, err := s.st.GetRecording(task.RecordingID); err == nil &&
 			(rec.Status == "failed" || rec.Status == "skipped") {
+			dto.Retryable = true
+		}
+	}
+	if task.Queue == "convert" && state == "history" && task.Status == "failed" && task.RecordingID > 0 {
+		if _, err := s.st.GetRecording(task.RecordingID); err == nil {
 			dto.Retryable = true
 		}
 	}

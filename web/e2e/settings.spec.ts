@@ -11,6 +11,7 @@ const defaultSettings = {
   monitor_interval_seconds: 30,
   send_target_display_mode: 'name',
   ffmpeg_path: '',
+  convert_failure_action: 'send_original',
   auto_delete_original_after_convert: false,
   auto_delete_converted_after_send: false,
   auto_delete_original_after_send: false,
@@ -33,6 +34,7 @@ test('设置页保存并持久化各项配置', async ({ page }) => {
   await page.locator('#max-convert-concurrency').fill('3');
   await page.locator('#max-send-concurrency').fill('4');
   await page.locator('#queue-cleanup-days').fill('14');
+  await page.locator('#convert-failure-action').selectOption('fail');
   await page.locator('#single-file-size-percent').fill('80');
   await expect(page.getByText(/当前预估: 1\.56 GB/)).toBeVisible();
   await expect(page.getByText(/当前预估: 3\.13 GB/)).toBeVisible();
@@ -60,6 +62,7 @@ test('设置页保存并持久化各项配置', async ({ page }) => {
   await expect(page.locator('#max-convert-concurrency')).toHaveValue('3');
   await expect(page.locator('#max-send-concurrency')).toHaveValue('4');
   await expect(page.locator('#queue-cleanup-days')).toHaveValue('14');
+  await expect(page.locator('#convert-failure-action')).toHaveValue('fail');
   await expect(page.locator('#single-file-size-percent')).toHaveValue('80');
   await expect(page.locator('#premium-4gb-upload')).toHaveAttribute(
     'aria-checked',

@@ -37,6 +37,170 @@ func insertRetryTestRecording(t *testing.T, st *Store, path string) int64 {
 	return id
 }
 
+func TestConvertFailureActionSetting(t *testing.T) {
+	st := openTestStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取默认设置失败: %v", err)
+	}
+	if settings.ConvertFailureAction != ConvertFailureSendOriginal {
+		t.Fatalf("默认转码失败处理异常: %q", settings.ConvertFailureAction)
+	}
+	settings.ConvertFailureAction = ConvertFailureFail
+	if err := st.SaveSettings(settings); err != nil {
+		t.Fatalf("保存转码失败处理失败: %v", err)
+	}
+	loaded, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取转码失败处理失败: %v", err)
+	}
+	if loaded.ConvertFailureAction != ConvertFailureFail {
+		t.Fatalf("保存后的转码失败处理异常: %q", loaded.ConvertFailureAction)
+	}
+	loaded.ConvertFailureAction = "unknown"
+	if err := st.SaveSettings(loaded); err != nil {
+		t.Fatalf("保存未知转码失败处理失败: %v", err)
+	}
+	loaded, err = st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取归一化转码失败处理失败: %v", err)
+	}
+	if loaded.ConvertFailureAction != ConvertFailureSendOriginal {
+		t.Fatalf("未知转码失败处理应回退为发送源文件: %q", loaded.ConvertFailureAction)
+	}
+}
+
+func TestQueueTaskPauseResumeDeleteAndRetryConvert(t *testing.T) {
+	st := openTestStore(t)
+	recID, inserted, err := st.InsertRecording(Recording{
+		TargetURL: "https://example.com/live",
+		FilePath:  "/tmp/queue-action.flv",
+		FileSize:  100,
+		Status:    "converting",
+		CreatedAt: 100,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("插入录制记录失败: inserted=%v err=%v", inserted, err)
+	}
+	taskID, err := st.CreateQueueTask(QueueHistory{
+		Queue:       "convert",
+		RecordingID: recID,
+		Status:      "converting",
+		CreatedAt:   110,
+	})
+	if err != nil {
+		t.Fatalf("创建转码任务失败: %v", err)
+	}
+	if err := st.PauseQueueTask("convert", taskID, recID); err != nil {
+		t.Fatalf("暂停转码任务失败: %v", err)
+	}
+	task, err := st.GetQueueTask(taskID)
+	if err != nil || task.Status != "paused" || task.FinishedAt != 0 {
+		t.Fatalf("暂停后任务状态异常: %+v err=%v", task, err)
+	}
+	rec, err := st.GetRecording(recID)
+	if err != nil || rec.Status != "paused" {
+		t.Fatalf("暂停后录制状态异常: %+v err=%v", rec, err)
+	}
+	if err := st.ResumeQueueTask("convert", taskID, recID); err != nil {
+		t.Fatalf("运行暂停任务失败: %v", err)
+	}
+	task, err = st.GetQueueTask(taskID)
+	if err != nil || task.Status != "queued" || task.FinishedAt != 0 {
+		t.Fatalf("运行后任务状态异常: %+v err=%v", task, err)
+	}
+	rec, err = st.GetRecording(recID)
+	if err != nil || rec.Status != "pending" {
+		t.Fatalf("运行后录制状态异常: %+v err=%v", rec, err)
+	}
+	if err := st.ResumeQueueTask("convert", taskID, recID); !errors.Is(err, ErrQueueTaskNotActionable) {
+		t.Fatalf("非暂停任务运行应被拒绝, 实际为 %v", err)
+	}
+	if err := st.UpdateQueueTask(taskID, "failed", "转码失败", 200); err != nil {
+		t.Fatalf("标记转码失败失败: %v", err)
+	}
+	if err := st.DeleteQueueTask(taskID); err != nil {
+		t.Fatalf("删除已失败任务失败: %v", err)
+	}
+	if _, err := st.GetQueueTask(taskID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("删除后任务应不存在, 实际为 %v", err)
+	}
+
+	retryRecID, inserted, err := st.InsertRecording(Recording{
+		TargetURL: "https://example.com/retry-convert",
+		FilePath:  "/tmp/retry-convert.flv",
+		FileSize:  100,
+		Status:    "failed",
+		Error:     "转码失败",
+		Outputs:   []RecordingOutput{{Path: "/tmp/retry-convert.mp4", Size: 100}},
+		CreatedAt: 100,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("插入待重试录制失败: inserted=%v err=%v", inserted, err)
+	}
+	retryTaskID, err := st.CreateQueueTask(QueueHistory{
+		Queue:       "convert",
+		RecordingID: retryRecID,
+		Status:      "failed",
+		Message:     "转码失败",
+		CreatedAt:   110,
+		FinishedAt:  120,
+	})
+	if err != nil {
+		t.Fatalf("创建失败转码任务失败: %v", err)
+	}
+	unfinishedSendID, err := st.CreateQueueTask(QueueHistory{
+		Queue:       "send",
+		RecordingID: retryRecID,
+		Status:      "queued",
+		CreatedAt:   115,
+	})
+	if err != nil {
+		t.Fatalf("创建未结束发送任务失败: %v", err)
+	}
+	gotRecID, err := st.RetryConvertTask(retryTaskID)
+	if err != nil || gotRecID != retryRecID {
+		t.Fatalf("重试转码失败: recID=%d err=%v", gotRecID, err)
+	}
+	task, err = st.GetQueueTask(retryTaskID)
+	if err != nil || task.Status != "queued" || task.FinishedAt != 0 || task.Message != "" {
+		t.Fatalf("重试后转码任务异常: %+v err=%v", task, err)
+	}
+	rec, err = st.GetRecording(retryRecID)
+	if err != nil || rec.Status != "pending" || rec.Error != "" || len(rec.Outputs) != 0 {
+		t.Fatalf("重试后录制状态异常: %+v err=%v", rec, err)
+	}
+	if _, err := st.GetQueueTask(unfinishedSendID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("重试转码应删除未结束发送任务, 实际为 %v", err)
+	}
+
+	pauseRecID, inserted, err := st.InsertRecording(Recording{
+		TargetURL: "https://example.com/pause-delete",
+		FilePath:  "/tmp/pause-delete.flv",
+		Status:    "paused",
+		CreatedAt: 100,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("插入暂停录制失败: inserted=%v err=%v", inserted, err)
+	}
+	pauseTaskID, err := st.CreateQueueTask(QueueHistory{
+		Queue:       "send",
+		RecordingID: pauseRecID,
+		Status:      "paused",
+		CreatedAt:   110,
+	})
+	if err != nil {
+		t.Fatalf("创建暂停发送任务失败: %v", err)
+	}
+	if err := st.DeleteQueueTask(pauseTaskID); err != nil {
+		t.Fatalf("删除暂停任务失败: %v", err)
+	}
+	pausedRec, err := st.GetRecording(pauseRecID)
+	if err != nil || pausedRec.Status != "failed" || pausedRec.Error != "任务已删除" {
+		t.Fatalf("删除暂停任务后录制状态异常: %+v err=%v", pausedRec, err)
+	}
+}
+
 func TestSettingsTemplatesAndCustomVariables(t *testing.T) {
 	st := openTestStore(t)
 	defaults, err := st.GetSettings()

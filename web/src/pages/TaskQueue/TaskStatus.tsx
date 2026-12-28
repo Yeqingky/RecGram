@@ -38,12 +38,14 @@ const statusMeta: Record<
   convert: {
     converting: { label: '转码中', tone: 'success' },
     queued: { label: '排队中', tone: 'muted' },
+    paused: { label: '已暂停', tone: 'warning' },
     completed: { label: '已完成', tone: 'muted' },
     failed: { label: '失败', tone: 'danger' },
   },
   send: {
     uploading: { label: '发送中', tone: 'success' },
     queued: { label: '排队中', tone: 'muted' },
+    paused: { label: '已暂停', tone: 'warning' },
     sent: { label: '已发送', tone: 'muted' },
     failed: { label: '发送失败', tone: 'danger' },
     skipped: { label: '未发送', tone: 'danger' },

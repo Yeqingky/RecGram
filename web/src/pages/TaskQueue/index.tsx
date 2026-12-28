@@ -1,3 +1,4 @@
+import ConfirmDialog from '@/components/ConfirmDialog';
 import DataTable, { type DataTableColumn } from '@/components/DataTable';
 import PageHeader from '@/components/PageHeader';
 import { Button } from '@/components/ui/button';
@@ -14,11 +15,20 @@ import {
 } from '@/services/api';
 import { useEventStream } from '@/hooks/useEventStream';
 import { errorMessage, formatBytes, formatTime } from '@/utils/format';
-import { Loader2, RefreshCw, RotateCcw } from 'lucide-react';
+import {
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import TaskAssociationDialog from './TaskAssociationDialog';
 import { QueueTaskStatus } from './TaskStatus';
+
+type TaskAction = 'retry' | 'pause' | 'resume' | 'delete';
 
 const emptySection: QueueSection = { active: [], queued: [], history: [] };
 
@@ -151,7 +161,10 @@ export default function TaskQueuePage() {
     null,
   );
   const [loading, setLoading] = useState(true);
-  const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [pendingAction, setPendingAction] = useState<{
+    taskId: number;
+    action: TaskAction;
+  } | null>(null);
   const [selectedTaskCode, setSelectedTaskCode] = useState<string | null>(null);
   const metaQueueRef = useRef<TaskQueue | null>(null);
   const metaVersionRef = useRef<number | null>(null);
@@ -215,17 +228,144 @@ export default function TaskQueuePage() {
     [metaQueue, dynamicQueue],
   );
 
-  const handleRetry = async (item: QueueTaskItem) => {
-    setRetryingId(item.queue_task_id);
+  const runTaskAction = async (
+    item: QueueTaskItem,
+    action: TaskAction,
+    task: () => Promise<unknown>,
+    successMessage: string,
+  ) => {
+    setPendingAction({ taskId: item.queue_task_id, action });
     try {
-      await api.retryRecording(item.id, item.queue_task_id);
-      toast.success('已重新加入发送队列');
+      await task();
+      toast.success(successMessage);
       await refresh();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
-      setRetryingId(null);
+      setPendingAction(null);
     }
+  };
+
+  const handleRetry = (item: QueueTaskItem) =>
+    runTaskAction(
+      item,
+      'retry',
+      () =>
+        item.queue === 'convert'
+          ? api.retryQueueTask(item.queue_task_id)
+          : api.retryRecording(item.id, item.queue_task_id),
+      item.queue === 'convert' ? '已重新加入转码队列' : '已重新加入发送队列',
+    );
+
+  const handlePause = (item: QueueTaskItem) =>
+    runTaskAction(
+      item,
+      'pause',
+      () => api.pauseQueueTask(item.queue_task_id),
+      '任务已暂停',
+    );
+
+  const handleResume = (item: QueueTaskItem) =>
+    runTaskAction(
+      item,
+      'resume',
+      () => api.resumeQueueTask(item.queue_task_id),
+      '任务已继续',
+    );
+
+  const handleDelete = (item: QueueTaskItem) =>
+    runTaskAction(
+      item,
+      'delete',
+      () => api.deleteQueueTask(item.queue_task_id),
+      '任务已删除',
+    );
+
+  const renderActions = (item: QueueTaskItem) => {
+    const busy =
+      pendingAction?.taskId === item.queue_task_id
+        ? pendingAction.action
+        : null;
+    const buttons = [];
+    if (item.state === 'active') {
+      buttons.push(
+        <Button
+          key="pause"
+          variant="ghost"
+          size="sm"
+          disabled={busy !== null}
+          onClick={() => void handlePause(item)}
+        >
+          {busy === 'pause' ? <Loader2 className="animate-spin" /> : <Pause />}
+          暂停
+        </Button>,
+      );
+    }
+    if (item.status === 'paused') {
+      buttons.push(
+        <Button
+          key="resume"
+          variant="ghost"
+          size="sm"
+          disabled={busy !== null}
+          onClick={() => void handleResume(item)}
+        >
+          {busy === 'resume' ? <Loader2 className="animate-spin" /> : <Play />}
+          运行
+        </Button>,
+      );
+    }
+    if (item.state === 'history' && item.retryable) {
+      buttons.push(
+        <Button
+          key="retry"
+          variant="ghost"
+          size="sm"
+          disabled={busy !== null}
+          onClick={() => void handleRetry(item)}
+        >
+          {busy === 'retry' ? (
+            <Loader2 className="animate-spin" />
+          ) : (
+            <RotateCcw />
+          )}
+          重试
+        </Button>,
+      );
+    }
+    const deletable =
+      item.status === 'paused' ||
+      (item.state === 'history' &&
+        ['failed', 'completed', 'sent', 'skipped'].includes(item.status));
+    if (deletable) {
+      buttons.push(
+        <ConfirmDialog
+          key="delete"
+          title="删除任务"
+          description="删除后无法恢复."
+          confirmLabel="删除"
+          onConfirm={() => handleDelete(item)}
+        >
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy !== null}
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+          >
+            {busy === 'delete' ? (
+              <Loader2 className="animate-spin" />
+            ) : (
+              <Trash2 />
+            )}
+            删除
+          </Button>
+        </ConfirmDialog>,
+      );
+    }
+    if (buttons.length === 0) {
+      return null;
+    }
+    return <div className="flex items-center gap-1">{buttons}</div>;
   };
 
   const buildColumns = (
@@ -294,33 +434,13 @@ export default function TaskQueuePage() {
           item.state === 'history' ? item.finished_at : item.created_at,
         ),
     },
-    ...(queueKey === 'send'
+    ...(queueKey === 'convert' || queueKey === 'send'
       ? [
           {
             key: 'actions',
             title: '操作',
-            className: 'w-[100px]',
-            render: (item: QueueTaskItem) => {
-              if (!item.retryable) {
-                return null;
-              }
-              const retrying = retryingId === item.queue_task_id;
-              return (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={retrying}
-                  onClick={() => handleRetry(item)}
-                >
-                  {retrying ? (
-                    <Loader2 className="animate-spin" />
-                  ) : (
-                    <RotateCcw />
-                  )}
-                  重试
-                </Button>
-              );
-            },
+            className: 'w-[180px]',
+            render: (item: QueueTaskItem) => renderActions(item),
           },
         ]
       : []),

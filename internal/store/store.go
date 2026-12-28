@@ -141,7 +141,22 @@ const (
 	MinSingleFileSizePercent = 10
 	// MaxSingleFileSizePercent 是单文件大小允许的最大百分比.
 	MaxSingleFileSizePercent = 95
+	// ConvertFailureSendOriginal 表示转码失败后发送原始文件.
+	ConvertFailureSendOriginal = "send_original"
+	// ConvertFailureFail 表示转码失败后标记任务失败.
+	ConvertFailureFail = "fail"
 )
+
+// ErrQueueTaskNotActionable 表示当前队列任务状态不支持该操作.
+var ErrQueueTaskNotActionable = errors.New("当前任务状态不支持该操作")
+
+// NormalizeConvertFailureAction 归一化转码失败处理配置.
+func NormalizeConvertFailureAction(value string) string {
+	if value == ConvertFailureFail {
+		return ConvertFailureFail
+	}
+	return ConvertFailureSendOriginal
+}
 
 // CustomVariable 表示自定义模板变量定义.
 type CustomVariable struct {
@@ -160,6 +175,7 @@ type Settings struct {
 	MonitorIntervalSeconds         int              `json:"monitor_interval_seconds"`
 	SendTargetDisplayMode          string           `json:"send_target_display_mode"`
 	FFmpegPath                     string           `json:"ffmpeg_path"`
+	ConvertFailureAction           string           `json:"convert_failure_action"`
 	AutoDeleteOriginalAfterConvert bool             `json:"auto_delete_original_after_convert"`
 	AutoDeleteConvertedAfterSend   bool             `json:"auto_delete_converted_after_send"`
 	AutoDeleteOriginalAfterSend    bool             `json:"auto_delete_original_after_send"`
@@ -792,7 +808,7 @@ func (s *Store) FailOrphanedRecordings(now int64) error {
 	defer func() { _ = tx.Rollback() }()
 	message := ErrTelegramAccountDeleted.Error()
 	if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = ?
-		WHERE status IN ('pending', 'converting', 'ready', 'uploading')
+		WHERE status IN ('pending', 'converting', 'ready', 'uploading', 'paused')
 			AND telegram_account_id > 0
 			AND NOT EXISTS (SELECT 1 FROM telegram_accounts WHERE id = recordings.telegram_account_id)`, message); err != nil {
 		return err
@@ -1105,6 +1121,169 @@ func (s *Store) ListFinishedQueueTasks(queue string, limit int) ([]QueueHistory,
 func (s *Store) DeleteUnfinishedQueueTasks(queue string, recordingID int64) error {
 	_, err := s.db.Exec(`DELETE FROM queue_history WHERE queue = ? AND recording_id = ? AND finished_at = 0`, queue, recordingID)
 	return err
+}
+
+// PauseQueueTask 将正在运行的转码/发送任务暂停.
+func (s *Store) PauseQueueTask(queue string, taskID, recordingID int64) error {
+	activeStatus := ""
+	switch queue {
+	case "convert":
+		activeStatus = "converting"
+	case "send":
+		activeStatus = "uploading"
+	default:
+		return ErrQueueTaskNotActionable
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE queue_history SET status = 'paused', message = ''
+		WHERE id = ? AND queue = ? AND recording_id = ? AND finished_at = 0 AND status = ?`,
+		taskID, queue, recordingID, activeStatus)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrQueueTaskNotActionable
+	}
+	res, err = tx.Exec(`UPDATE recordings SET status = 'paused', error = '', uploaded_at = 0
+		WHERE id = ? AND status = ?`, recordingID, activeStatus)
+	if err != nil {
+		return err
+	}
+	affected, err = res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrQueueTaskNotActionable
+	}
+	return tx.Commit()
+}
+
+// ResumeQueueTask 将已暂停的转码/发送任务重新放回队列.
+func (s *Store) ResumeQueueTask(queue string, taskID, recordingID int64) error {
+	recordingStatus := ""
+	switch queue {
+	case "convert":
+		recordingStatus = "pending"
+	case "send":
+		recordingStatus = "ready"
+	default:
+		return ErrQueueTaskNotActionable
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE queue_history SET status = 'queued', message = ''
+		WHERE id = ? AND queue = ? AND recording_id = ? AND finished_at = 0 AND status = 'paused'`,
+		taskID, queue, recordingID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrQueueTaskNotActionable
+	}
+	res, err = tx.Exec(`UPDATE recordings SET status = ?, error = '', uploaded_at = 0
+		WHERE id = ? AND status = 'paused'`, recordingStatus, recordingID)
+	if err != nil {
+		return err
+	}
+	affected, err = res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrQueueTaskNotActionable
+	}
+	return tx.Commit()
+}
+
+// RetryConvertTask 重试失败的转码任务并清空旧的转码输出.
+func (s *Store) RetryConvertTask(taskID int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var recordingID, finishedAt int64
+	var status string
+	if err := tx.QueryRow(`SELECT recording_id, status, finished_at FROM queue_history
+		WHERE id = ? AND queue = 'convert'`, taskID).Scan(&recordingID, &status, &finishedAt); err != nil {
+		return 0, err
+	}
+	if status != "failed" || finishedAt == 0 || recordingID <= 0 {
+		return 0, ErrQueueTaskNotActionable
+	}
+	if _, err := tx.Exec(`DELETE FROM queue_history
+		WHERE queue = 'send' AND recording_id = ? AND finished_at = 0`, recordingID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE queue_history SET status = 'queued', message = '', finished_at = 0, created_at = ?
+		WHERE id = ? AND queue = 'convert'`, time.Now().Unix(), taskID); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE recordings SET status = 'pending', error = '', outputs_json = '', converted_path = '', uploaded_at = 0
+		WHERE id = ?`, recordingID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, sql.ErrNoRows
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return recordingID, nil
+}
+
+// DeleteQueueTask 删除已暂停或已结束的转码/发送队列任务.
+func (s *Store) DeleteQueueTask(taskID int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var queue, status string
+	var recordingID, finishedAt int64
+	if err := tx.QueryRow(`SELECT queue, recording_id, status, finished_at FROM queue_history WHERE id = ?`, taskID).
+		Scan(&queue, &recordingID, &status, &finishedAt); err != nil {
+		return err
+	}
+	if queue != "convert" && queue != "send" {
+		return ErrQueueTaskNotActionable
+	}
+	paused := finishedAt == 0 && status == "paused"
+	finished := finishedAt > 0 && (status == "failed" || status == "completed" || status == "sent" || status == "skipped")
+	if !paused && !finished {
+		return ErrQueueTaskNotActionable
+	}
+	if paused && recordingID > 0 {
+		if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = '任务已删除', uploaded_at = 0
+			WHERE id = ? AND status = 'paused'`, recordingID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM queue_history WHERE id = ?`, taskID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListTaskAssociations 返回录制任务及其关联的转码/发送任务.
@@ -1422,7 +1601,7 @@ func (s *Store) DeleteTelegramAccount(id int64) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE recordings SET status = 'failed', error = ?
-		WHERE telegram_account_id = ? AND status IN ('pending', 'converting', 'ready', 'uploading')`,
+		WHERE telegram_account_id = ? AND status IN ('pending', 'converting', 'ready', 'uploading', 'paused')`,
 		ErrTelegramAccountDeleted.Error(), id); err != nil {
 		return err
 	}
@@ -1555,7 +1734,7 @@ func (s *Store) CreateAuth(auth Auth) error {
 
 // GetSettings 读取应用设置.
 func (s *Store) GetSettings() (Settings, error) {
-	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'premium_4gb_upload', 'single_file_size_percent', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send', 'filename_template', 'description_template', 'custom_variables')`)
+	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'premium_4gb_upload', 'single_file_size_percent', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'convert_failure_action', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send', 'filename_template', 'description_template', 'custom_variables')`)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -1569,6 +1748,7 @@ func (s *Store) GetSettings() (Settings, error) {
 		SingleFileSizePercent:   DefaultSingleFileSizePercent,
 		MonitorIntervalSeconds:  30,
 		SendTargetDisplayMode:   "name",
+		ConvertFailureAction:    ConvertFailureSendOriginal,
 		FilenameTemplate:        templating.DefaultFilenameTemplate,
 		DescriptionTemplate:     templating.DefaultDescriptionTemplate,
 		CustomVariables:         []CustomVariable{},
@@ -1613,6 +1793,8 @@ func (s *Store) GetSettings() (Settings, error) {
 			}
 		case "ffmpeg_path":
 			settings.FFmpegPath = value
+		case "convert_failure_action":
+			settings.ConvertFailureAction = NormalizeConvertFailureAction(value)
 		case "auto_delete_original_after_convert":
 			settings.AutoDeleteOriginalAfterConvert = value == "1"
 		case "auto_delete_converted_after_send":
@@ -1719,6 +1901,9 @@ func (s *Store) SaveSettings(settings Settings) error {
 		return err
 	}
 	if _, err := tx.Exec(upsert, "ffmpeg_path", settings.FFmpegPath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "convert_failure_action", NormalizeConvertFailureAction(settings.ConvertFailureAction)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(upsert, "auto_delete_original_after_convert", boolString(settings.AutoDeleteOriginalAfterConvert)); err != nil {
