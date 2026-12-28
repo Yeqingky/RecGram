@@ -14,14 +14,17 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/Yeqingky/RecGram/internal/templating"
 )
 
 // TargetConfig 表示监听目标相对默认配置的覆盖项, nil 表示使用默认值.
 type TargetConfig struct {
-	MonitorIntervalSeconds         *int  `json:"monitor_interval_seconds"`
-	AutoDeleteOriginalAfterConvert *bool `json:"auto_delete_original_after_convert"`
-	AutoDeleteConvertedAfterSend   *bool `json:"auto_delete_converted_after_send"`
-	AutoDeleteOriginalAfterSend    *bool `json:"auto_delete_original_after_send"`
+	MonitorIntervalSeconds         *int              `json:"monitor_interval_seconds"`
+	AutoDeleteOriginalAfterConvert *bool             `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   *bool             `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    *bool             `json:"auto_delete_original_after_send"`
+	CustomVariables                map[string]string `json:"custom_variables,omitempty"`
 }
 
 // Target 表示数据库中的监听目标.
@@ -140,20 +143,29 @@ const (
 	MaxSingleFileSizePercent = 95
 )
 
+// CustomVariable 表示自定义模板变量定义.
+type CustomVariable struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+}
+
 // Settings 表示应用设置.
 type Settings struct {
-	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
-	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
-	MaxSendConcurrency             int    `json:"max_send_concurrency"`
-	QueueCleanupDays               int    `json:"queue_cleanup_days"`
-	Premium4GBUpload               bool   `json:"premium_4gb_upload"`
-	SingleFileSizePercent          int    `json:"single_file_size_percent"`
-	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
-	SendTargetDisplayMode          string `json:"send_target_display_mode"`
-	FFmpegPath                     string `json:"ffmpeg_path"`
-	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
-	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
-	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
+	MaxRecordingConcurrency        int              `json:"max_recording_concurrency"`
+	MaxConvertConcurrency          int              `json:"max_convert_concurrency"`
+	MaxSendConcurrency             int              `json:"max_send_concurrency"`
+	QueueCleanupDays               int              `json:"queue_cleanup_days"`
+	Premium4GBUpload               bool             `json:"premium_4gb_upload"`
+	SingleFileSizePercent          int              `json:"single_file_size_percent"`
+	MonitorIntervalSeconds         int              `json:"monitor_interval_seconds"`
+	SendTargetDisplayMode          string           `json:"send_target_display_mode"`
+	FFmpegPath                     string           `json:"ffmpeg_path"`
+	AutoDeleteOriginalAfterConvert bool             `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   bool             `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    bool             `json:"auto_delete_original_after_send"`
+	FilenameTemplate               string           `json:"filename_template"`
+	DescriptionTemplate            string           `json:"description_template"`
+	CustomVariables                []CustomVariable `json:"custom_variables"`
 }
 
 func normalizedSingleFileSizePercent(percent int) int {
@@ -228,6 +240,7 @@ CREATE TABLE IF NOT EXISTS targets (
 	auto_delete_original_after_convert INTEGER NOT NULL DEFAULT -1,
 	auto_delete_converted_after_send INTEGER NOT NULL DEFAULT -1,
 	auto_delete_original_after_send INTEGER NOT NULL DEFAULT -1,
+	custom_variables_json TEXT NOT NULL DEFAULT '{}',
 	created_at INTEGER NOT NULL
 );
 
@@ -330,6 +343,7 @@ CREATE TABLE IF NOT EXISTS admin_auth (
 		{"targets", "auto_delete_original_after_convert", "INTEGER NOT NULL DEFAULT -1"},
 		{"targets", "auto_delete_converted_after_send", "INTEGER NOT NULL DEFAULT -1"},
 		{"targets", "auto_delete_original_after_send", "INTEGER NOT NULL DEFAULT -1"},
+		{"targets", "custom_variables_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"recordings", "telegram_account_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"recordings", "telegram_target_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"recordings", "telegram_chat", "TEXT NOT NULL DEFAULT ''"},
@@ -438,14 +452,15 @@ func (s *Store) ensureSessionSchema() error {
 	return err
 }
 
-const targetColumns = `id, url, enabled, telegram_account_id, telegram_target_id, monitor_interval_seconds, auto_delete_original_after_convert, auto_delete_converted_after_send, auto_delete_original_after_send, created_at`
+const targetColumns = `id, url, enabled, telegram_account_id, telegram_target_id, monitor_interval_seconds, auto_delete_original_after_convert, auto_delete_converted_after_send, auto_delete_original_after_send, created_at, custom_variables_json`
 
 func scanTarget(scanner interface{ Scan(...any) error }) (Target, error) {
 	var target Target
 	var enabled, monitorInterval int
 	var autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend int
+	var customVariablesJSON string
 	err := scanner.Scan(&target.ID, &target.URL, &enabled, &target.TelegramAccountID, &target.TelegramTargetID,
-		&monitorInterval, &autoDeleteOriginalAfterConvert, &autoDeleteConvertedAfterSend, &autoDeleteOriginalAfterSend, &target.CreatedAt)
+		&monitorInterval, &autoDeleteOriginalAfterConvert, &autoDeleteConvertedAfterSend, &autoDeleteOriginalAfterSend, &target.CreatedAt, &customVariablesJSON)
 	if err != nil {
 		return Target{}, err
 	}
@@ -465,6 +480,15 @@ func scanTarget(scanner interface{ Scan(...any) error }) (Target, error) {
 	if autoDeleteOriginalAfterSend >= 0 {
 		value := autoDeleteOriginalAfterSend != 0
 		target.AutoDeleteOriginalAfterSend = &value
+	}
+	target.CustomVariables = map[string]string{}
+	if strings.TrimSpace(customVariablesJSON) != "" {
+		if err := json.Unmarshal([]byte(customVariablesJSON), &target.CustomVariables); err != nil {
+			return Target{}, fmt.Errorf("解析监听目标自定义变量失败: %w", err)
+		}
+		if target.CustomVariables == nil {
+			target.CustomVariables = map[string]string{}
+		}
 	}
 	return target, nil
 }
@@ -509,7 +533,7 @@ func (s *Store) AddTarget(url string, enabled bool) (Target, error) {
 	if err != nil {
 		return Target{}, err
 	}
-	return Target{ID: id, URL: url, Enabled: enabled, CreatedAt: createdAt}, nil
+	return Target{ID: id, URL: url, Enabled: enabled, CreatedAt: createdAt, TargetConfig: TargetConfig{CustomVariables: map[string]string{}}}, nil
 }
 
 // RemoveTarget 删除监听目标.
@@ -578,10 +602,19 @@ func (s *Store) SetTargetConfig(id int64, config TargetConfig) (Target, error) {
 	if config.AutoDeleteOriginalAfterSend != nil {
 		autoDeleteOriginalAfterSend = boolInt(*config.AutoDeleteOriginalAfterSend)
 	}
+	var customVariablesArg any
+	if config.CustomVariables != nil {
+		data, err := json.Marshal(config.CustomVariables)
+		if err != nil {
+			return Target{}, err
+		}
+		customVariablesArg = string(data)
+	}
 	res, err := s.db.Exec(`UPDATE targets SET monitor_interval_seconds = ?,
-		auto_delete_original_after_convert = ?, auto_delete_converted_after_send = ?, auto_delete_original_after_send = ? WHERE id = ?`,
+		auto_delete_original_after_convert = ?, auto_delete_converted_after_send = ?, auto_delete_original_after_send = ?,
+		custom_variables_json = COALESCE(?, custom_variables_json) WHERE id = ?`,
 		monitorInterval,
-		autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend, id)
+		autoDeleteOriginalAfterConvert, autoDeleteConvertedAfterSend, autoDeleteOriginalAfterSend, customVariablesArg, id)
 	if err != nil {
 		return Target{}, err
 	}
@@ -1513,7 +1546,7 @@ func (s *Store) CreateAuth(auth Auth) error {
 
 // GetSettings 读取应用设置.
 func (s *Store) GetSettings() (Settings, error) {
-	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'premium_4gb_upload', 'single_file_size_percent', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send')`)
+	rows, err := s.db.Query(`SELECT key, value FROM settings WHERE key IN ('max_recording_concurrency', 'max_convert_concurrency', 'max_send_concurrency', 'queue_cleanup_days', 'premium_4gb_upload', 'single_file_size_percent', 'monitor_interval_seconds', 'send_target_display_mode', 'ffmpeg_path', 'auto_delete_original_after_convert', 'auto_delete_converted_after_send', 'auto_delete_original_after_send', 'filename_template', 'description_template', 'custom_variables')`)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -1527,6 +1560,9 @@ func (s *Store) GetSettings() (Settings, error) {
 		SingleFileSizePercent:   DefaultSingleFileSizePercent,
 		MonitorIntervalSeconds:  30,
 		SendTargetDisplayMode:   "name",
+		FilenameTemplate:        templating.DefaultFilenameTemplate,
+		DescriptionTemplate:     templating.DefaultDescriptionTemplate,
+		CustomVariables:         []CustomVariable{},
 	}
 	for rows.Next() {
 		var key, value string
@@ -1574,7 +1610,23 @@ func (s *Store) GetSettings() (Settings, error) {
 			settings.AutoDeleteConvertedAfterSend = value == "1"
 		case "auto_delete_original_after_send":
 			settings.AutoDeleteOriginalAfterSend = value == "1"
+		case "filename_template":
+			settings.FilenameTemplate = value
+		case "description_template":
+			settings.DescriptionTemplate = value
+		case "custom_variables":
+			if strings.TrimSpace(value) != "" {
+				if err := json.Unmarshal([]byte(value), &settings.CustomVariables); err != nil {
+					return Settings{}, fmt.Errorf("解析自定义变量失败: %w", err)
+				}
+			}
 		}
+	}
+	if strings.TrimSpace(settings.FilenameTemplate) == "" {
+		settings.FilenameTemplate = templating.DefaultFilenameTemplate
+	}
+	if settings.CustomVariables == nil {
+		settings.CustomVariables = []CustomVariable{}
 	}
 	if settings.AutoDeleteOriginalAfterConvert {
 		settings.AutoDeleteOriginalAfterSend = false
@@ -1618,6 +1670,19 @@ func (s *Store) SaveSettings(settings Settings) error {
 	if settings.AutoDeleteOriginalAfterConvert {
 		autoDeleteOriginalAfterSend = false
 	}
+	filenameTemplate := strings.TrimSpace(settings.FilenameTemplate)
+	if filenameTemplate == "" {
+		filenameTemplate = templating.DefaultFilenameTemplate
+	}
+	descriptionTemplate := settings.DescriptionTemplate
+	customVariables := settings.CustomVariables
+	if customVariables == nil {
+		customVariables = []CustomVariable{}
+	}
+	customVariablesJSON, err := json.Marshal(customVariables)
+	if err != nil {
+		return err
+	}
 	const upsert = `INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`
 	if _, err := tx.Exec(upsert, "max_recording_concurrency", strconv.Itoa(recordingConcurrency)); err != nil {
@@ -1654,6 +1719,15 @@ func (s *Store) SaveSettings(settings Settings) error {
 		return err
 	}
 	if _, err := tx.Exec(upsert, "auto_delete_original_after_send", boolString(autoDeleteOriginalAfterSend)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "filename_template", filenameTemplate); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "description_template", descriptionTemplate); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(upsert, "custom_variables", string(customVariablesJSON)); err != nil {
 		return err
 	}
 	return tx.Commit()

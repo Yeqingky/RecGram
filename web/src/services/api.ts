@@ -8,6 +8,7 @@ export interface Target {
   auto_delete_original_after_convert: boolean | null;
   auto_delete_converted_after_send: boolean | null;
   auto_delete_original_after_send: boolean | null;
+  custom_variables: Record<string, string>;
   created_at: number;
   platform: string;
   host_name: string;
@@ -71,6 +72,11 @@ export interface TelegramAccountPayload {
 
 export type TargetDisplayMode = 'name' | 'id';
 
+export interface CustomVariable {
+  key: string;
+  label: string;
+}
+
 export interface Settings {
   max_recording_concurrency: number;
   max_convert_concurrency: number;
@@ -84,6 +90,9 @@ export interface Settings {
   auto_delete_original_after_convert: boolean;
   auto_delete_converted_after_send: boolean;
   auto_delete_original_after_send: boolean;
+  filename_template: string;
+  description_template: string;
+  custom_variables: CustomVariable[];
   ffmpeg_status: 'available' | 'missing' | 'error';
   ffmpeg_available: boolean;
   ffmpeg_resolved: string;
@@ -224,6 +233,7 @@ export const api = {
       auto_delete_original_after_convert: boolean;
       auto_delete_converted_after_send: boolean;
       auto_delete_original_after_send: boolean;
+      custom_variables?: Record<string, string>;
     },
   ) =>
     request<Target>(`/api/targets/${id}/config`, {
@@ -250,6 +260,9 @@ export const api = {
     auto_delete_original_after_convert: boolean;
     auto_delete_converted_after_send: boolean;
     auto_delete_original_after_send: boolean;
+    filename_template: string;
+    description_template: string;
+    custom_variables: CustomVariable[];
   }) =>
     request<Settings>('/api/settings', {
       method: 'PUT',

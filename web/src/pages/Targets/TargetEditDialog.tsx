@@ -24,6 +24,7 @@ interface TargetConfigFormValues {
   auto_delete_original_after_convert: boolean;
   auto_delete_converted_after_send: boolean;
   auto_delete_original_after_send: boolean;
+  custom_variables: Record<string, string>;
 }
 
 interface Props {
@@ -49,6 +50,7 @@ export default function TargetEditDialog({
       auto_delete_original_after_convert: false,
       auto_delete_converted_after_send: false,
       auto_delete_original_after_send: false,
+      custom_variables: {},
     },
   });
   const autoCleanupValues: AutoCleanupValues = {
@@ -71,6 +73,11 @@ export default function TargetEditDialog({
       target.auto_delete_original_after_convert ??
       defaults?.auto_delete_original_after_convert ??
       false;
+    const customVariables: Record<string, string> = {};
+    for (const variable of defaults?.custom_variables ?? []) {
+      customVariables[variable.key] =
+        target.custom_variables?.[variable.key] ?? '';
+    }
     form.reset({
       monitor_interval_seconds:
         target.monitor_interval_seconds ??
@@ -86,6 +93,7 @@ export default function TargetEditDialog({
         : (target.auto_delete_original_after_send ??
           defaults?.auto_delete_original_after_send ??
           false),
+      custom_variables: customVariables,
     });
   }, [open, target, defaults, form]);
 
@@ -94,6 +102,12 @@ export default function TargetEditDialog({
       return;
     }
     setSaving(true);
+    const customVariables: Record<string, string> = {};
+    for (const variable of defaults?.custom_variables ?? []) {
+      customVariables[variable.key] = String(
+        values.custom_variables?.[variable.key] ?? '',
+      );
+    }
     try {
       await api.updateTargetConfig(target.id, {
         monitor_interval_seconds: Number(values.monitor_interval_seconds) || 30,
@@ -108,6 +122,7 @@ export default function TargetEditDialog({
         )
           ? false
           : Boolean(values.auto_delete_original_after_send),
+        custom_variables: customVariables,
       });
       toast.success('目标配置已保存');
       onClose();
@@ -156,25 +171,46 @@ export default function TargetEditDialog({
                 inert={activeTab !== 'basic'}
               >
                 <div className="overflow-hidden">
-                  <div className="flex items-center justify-between gap-4 px-1 pb-1">
-                    <Label htmlFor="target-monitor-interval">监听间隔</Label>
-                    <div className="relative w-40">
-                      <Input
-                        id="target-monitor-interval"
-                        type="number"
-                        min={1}
-                        max={3600}
-                        step={1}
-                        required
-                        className="pr-8"
-                        {...form.register('monitor_interval_seconds', {
-                          valueAsNumber: true,
-                        })}
-                      />
-                      <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-sm text-muted-foreground">
-                        秒
-                      </span>
+                  <div className="flex flex-col gap-4 px-1 pb-1">
+                    <div className="flex items-center justify-between gap-4">
+                      <Label htmlFor="target-monitor-interval">监听间隔</Label>
+                      <div className="relative w-40">
+                        <Input
+                          id="target-monitor-interval"
+                          type="number"
+                          min={1}
+                          max={3600}
+                          step={1}
+                          required
+                          className="pr-8"
+                          {...form.register('monitor_interval_seconds', {
+                            valueAsNumber: true,
+                          })}
+                        />
+                        <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-sm text-muted-foreground">
+                          秒
+                        </span>
+                      </div>
                     </div>
+                    {(defaults?.custom_variables ?? []).map((variable) => (
+                      <div
+                        key={variable.key}
+                        className="flex items-center justify-between gap-4"
+                      >
+                        <Label
+                          htmlFor={`target-custom-variable-${variable.key}`}
+                        >
+                          {variable.label}
+                        </Label>
+                        <Input
+                          id={`target-custom-variable-${variable.key}`}
+                          className="w-40"
+                          {...form.register(
+                            `custom_variables.${variable.key}`,
+                          )}
+                        />
+                      </div>
+                    ))}
                   </div>
                 </div>
               </TabsContent>

@@ -17,32 +17,34 @@ import (
 	"github.com/Yeqingky/RecGram/internal/recorder"
 	"github.com/Yeqingky/RecGram/internal/store"
 	"github.com/Yeqingky/RecGram/internal/telegram"
+	"github.com/Yeqingky/RecGram/internal/templating"
 )
 
 const passwordKey = "password"
 
 type targetDTO struct {
-	ID                             int64  `json:"id"`
-	URL                            string `json:"url"`
-	Enabled                        bool   `json:"enabled"`
-	TelegramAccountID              int64  `json:"telegram_account_id"`
-	TelegramTargetID               int64  `json:"telegram_target_id"`
-	MonitorIntervalSeconds         *int   `json:"monitor_interval_seconds"`
-	AutoDeleteOriginalAfterConvert *bool  `json:"auto_delete_original_after_convert"`
-	AutoDeleteConvertedAfterSend   *bool  `json:"auto_delete_converted_after_send"`
-	AutoDeleteOriginalAfterSend    *bool  `json:"auto_delete_original_after_send"`
-	CreatedAt                      int64  `json:"created_at"`
-	Platform                       string `json:"platform"`
-	HostName                       string `json:"host_name"`
-	RoomName                       string `json:"room_name"`
-	Live                           bool   `json:"live"`
-	Listening                      bool   `json:"listening"`
-	Recording                      bool   `json:"recording"`
-	RecordingPreparing             bool   `json:"recording_preparing"`
-	Initializing                   bool   `json:"initializing"`
-	LastError                      string `json:"last_error,omitempty"`
-	LastStartTime                  int64  `json:"last_start_time,omitempty"`
-	LiveID                         string `json:"live_id,omitempty"`
+	ID                             int64             `json:"id"`
+	URL                            string            `json:"url"`
+	Enabled                        bool              `json:"enabled"`
+	TelegramAccountID              int64             `json:"telegram_account_id"`
+	TelegramTargetID               int64             `json:"telegram_target_id"`
+	MonitorIntervalSeconds         *int              `json:"monitor_interval_seconds"`
+	AutoDeleteOriginalAfterConvert *bool             `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   *bool             `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    *bool             `json:"auto_delete_original_after_send"`
+	CustomVariables                map[string]string `json:"custom_variables"`
+	CreatedAt                      int64             `json:"created_at"`
+	Platform                       string            `json:"platform"`
+	HostName                       string            `json:"host_name"`
+	RoomName                       string            `json:"room_name"`
+	Live                           bool              `json:"live"`
+	Listening                      bool              `json:"listening"`
+	Recording                      bool              `json:"recording"`
+	RecordingPreparing             bool              `json:"recording_preparing"`
+	Initializing                   bool              `json:"initializing"`
+	LastError                      string            `json:"last_error,omitempty"`
+	LastStartTime                  int64             `json:"last_start_time,omitempty"`
+	LiveID                         string            `json:"live_id,omitempty"`
 }
 
 type telegramTargetDTO struct {
@@ -68,23 +70,26 @@ type telegramAccountDTO struct {
 }
 
 type settingsDTO struct {
-	MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
-	MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
-	MaxSendConcurrency             int    `json:"max_send_concurrency"`
-	QueueCleanupDays               int    `json:"queue_cleanup_days"`
-	Premium4GBUpload               bool   `json:"premium_4gb_upload"`
-	SingleFileSizePercent          int    `json:"single_file_size_percent"`
-	MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
-	SendTargetDisplayMode          string `json:"send_target_display_mode"`
-	FFmpegPath                     string `json:"ffmpeg_path"`
-	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
-	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
-	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
-	FFmpegStatus                   string `json:"ffmpeg_status"`
-	FFmpegAvailable                bool   `json:"ffmpeg_available"`
-	FFmpegResolved                 string `json:"ffmpeg_resolved"`
-	FFmpegVersion                  string `json:"ffmpeg_version,omitempty"`
-	FFmpegError                    string `json:"ffmpeg_error,omitempty"`
+	MaxRecordingConcurrency        int                    `json:"max_recording_concurrency"`
+	MaxConvertConcurrency          int                    `json:"max_convert_concurrency"`
+	MaxSendConcurrency             int                    `json:"max_send_concurrency"`
+	QueueCleanupDays               int                    `json:"queue_cleanup_days"`
+	Premium4GBUpload               bool                   `json:"premium_4gb_upload"`
+	SingleFileSizePercent          int                    `json:"single_file_size_percent"`
+	MonitorIntervalSeconds         int                    `json:"monitor_interval_seconds"`
+	SendTargetDisplayMode          string                 `json:"send_target_display_mode"`
+	FFmpegPath                     string                 `json:"ffmpeg_path"`
+	AutoDeleteOriginalAfterConvert bool                   `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   bool                   `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    bool                   `json:"auto_delete_original_after_send"`
+	FilenameTemplate               string                 `json:"filename_template"`
+	DescriptionTemplate            string                 `json:"description_template"`
+	CustomVariables                []store.CustomVariable `json:"custom_variables"`
+	FFmpegStatus                   string                 `json:"ffmpeg_status"`
+	FFmpegAvailable                bool                   `json:"ffmpeg_available"`
+	FFmpegResolved                 string                 `json:"ffmpeg_resolved"`
+	FFmpegVersion                  string                 `json:"ffmpeg_version,omitempty"`
+	FFmpegError                    string                 `json:"ffmpeg_error,omitempty"`
 }
 
 type queueSendProgressDTO struct {
@@ -320,10 +325,11 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 		return
 	}
 	var req struct {
-		MonitorIntervalSeconds         int  `json:"monitor_interval_seconds"`
-		AutoDeleteOriginalAfterConvert bool `json:"auto_delete_original_after_convert"`
-		AutoDeleteConvertedAfterSend   bool `json:"auto_delete_converted_after_send"`
-		AutoDeleteOriginalAfterSend    bool `json:"auto_delete_original_after_send"`
+		MonitorIntervalSeconds         int               `json:"monitor_interval_seconds"`
+		AutoDeleteOriginalAfterConvert bool              `json:"auto_delete_original_after_convert"`
+		AutoDeleteConvertedAfterSend   bool              `json:"auto_delete_converted_after_send"`
+		AutoDeleteOriginalAfterSend    bool              `json:"auto_delete_original_after_send"`
+		CustomVariables                map[string]string `json:"custom_variables"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
@@ -336,6 +342,12 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 	if req.AutoDeleteOriginalAfterConvert && req.AutoDeleteOriginalAfterSend {
 		writeError(c, http.StatusBadRequest, errors.New("已开启转码完成后自动删除原始文件, 不能同时开启发送完成后自动删除原始文件"))
 		return
+	}
+	for key := range req.CustomVariables {
+		if !templating.ValidCustomVariableKey(key) {
+			writeError(c, http.StatusBadRequest, errors.New("自定义变量名只能包含小写字母"))
+			return
+		}
 	}
 	settings, err := s.st.GetSettings()
 	if err != nil {
@@ -358,6 +370,9 @@ func (s *Server) updateTargetConfig(c *gin.Context) {
 	if req.AutoDeleteOriginalAfterSend != settings.AutoDeleteOriginalAfterSend {
 		value := req.AutoDeleteOriginalAfterSend
 		config.AutoDeleteOriginalAfterSend = &value
+	}
+	if req.CustomVariables != nil {
+		config.CustomVariables = req.CustomVariables
 	}
 	target, err := s.st.SetTargetConfig(id, config)
 	if err != nil {
@@ -484,18 +499,21 @@ func (s *Server) getSettings(c *gin.Context) {
 
 func (s *Server) updateSettings(c *gin.Context) {
 	var req struct {
-		MaxRecordingConcurrency        int    `json:"max_recording_concurrency"`
-		MaxConvertConcurrency          int    `json:"max_convert_concurrency"`
-		MaxSendConcurrency             int    `json:"max_send_concurrency"`
-		QueueCleanupDays               int    `json:"queue_cleanup_days"`
-		Premium4GBUpload               bool   `json:"premium_4gb_upload"`
-		SingleFileSizePercent          int    `json:"single_file_size_percent"`
-		MonitorIntervalSeconds         int    `json:"monitor_interval_seconds"`
-		SendTargetDisplayMode          string `json:"send_target_display_mode"`
-		FFmpegPath                     string `json:"ffmpeg_path"`
-		AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
-		AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
-		AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
+		MaxRecordingConcurrency        int                     `json:"max_recording_concurrency"`
+		MaxConvertConcurrency          int                     `json:"max_convert_concurrency"`
+		MaxSendConcurrency             int                     `json:"max_send_concurrency"`
+		QueueCleanupDays               int                     `json:"queue_cleanup_days"`
+		Premium4GBUpload               bool                    `json:"premium_4gb_upload"`
+		SingleFileSizePercent          int                     `json:"single_file_size_percent"`
+		MonitorIntervalSeconds         int                     `json:"monitor_interval_seconds"`
+		SendTargetDisplayMode          string                  `json:"send_target_display_mode"`
+		FFmpegPath                     string                  `json:"ffmpeg_path"`
+		AutoDeleteOriginalAfterConvert bool                    `json:"auto_delete_original_after_convert"`
+		AutoDeleteConvertedAfterSend   bool                    `json:"auto_delete_converted_after_send"`
+		AutoDeleteOriginalAfterSend    bool                    `json:"auto_delete_original_after_send"`
+		FilenameTemplate               *string                 `json:"filename_template"`
+		DescriptionTemplate            *string                 `json:"description_template"`
+		CustomVariables                *[]store.CustomVariable `json:"custom_variables"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("请求参数无效"))
@@ -553,6 +571,30 @@ func (s *Server) updateSettings(c *gin.Context) {
 			return
 		}
 	}
+	current, err := s.st.GetSettings()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	filenameTemplate := current.FilenameTemplate
+	if req.FilenameTemplate != nil {
+		filenameTemplate = strings.TrimSpace(*req.FilenameTemplate)
+		if filenameTemplate == "" {
+			filenameTemplate = templating.DefaultFilenameTemplate
+		}
+	}
+	descriptionTemplate := current.DescriptionTemplate
+	if req.DescriptionTemplate != nil {
+		descriptionTemplate = *req.DescriptionTemplate
+	}
+	customVariables := current.CustomVariables
+	if req.CustomVariables != nil {
+		customVariables, err = normalizeCustomVariables(*req.CustomVariables)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
+	}
 	settings := store.Settings{
 		MaxRecordingConcurrency:        req.MaxRecordingConcurrency,
 		MaxConvertConcurrency:          req.MaxConvertConcurrency,
@@ -566,6 +608,9 @@ func (s *Server) updateSettings(c *gin.Context) {
 		AutoDeleteOriginalAfterConvert: req.AutoDeleteOriginalAfterConvert,
 		AutoDeleteConvertedAfterSend:   req.AutoDeleteConvertedAfterSend,
 		AutoDeleteOriginalAfterSend:    req.AutoDeleteOriginalAfterSend,
+		FilenameTemplate:               filenameTemplate,
+		DescriptionTemplate:            descriptionTemplate,
+		CustomVariables:                customVariables,
 	}
 	if err := s.st.SaveSettings(settings); err != nil {
 		writeError(c, http.StatusInternalServerError, err)
@@ -574,13 +619,42 @@ func (s *Server) updateSettings(c *gin.Context) {
 	s.rec.SetMaxRecordings(settings.MaxRecordingConcurrency)
 	s.rec.SetPartSizeLimit(settings.SingleFileSizeLimitBytes())
 	s.rec.SetDefaultInterval(time.Duration(monitorInterval) * time.Second)
+	s.rec.SetFilenameTemplate(settings.FilenameTemplate)
 	s.applyMonitorIntervals()
 	s.triggerQueues()
 	s.runCleanup()
 	c.JSON(http.StatusOK, buildSettingsDTO(c.Request.Context(), settings))
 }
 
+func normalizeCustomVariables(input []store.CustomVariable) ([]store.CustomVariable, error) {
+	result := make([]store.CustomVariable, 0, len(input))
+	seen := make(map[string]bool)
+	for _, item := range input {
+		key := strings.TrimSpace(item.Key)
+		label := strings.TrimSpace(item.Label)
+		if key == "" && label == "" {
+			continue
+		}
+		if !templating.ValidCustomVariableKey(key) {
+			return nil, errors.New("自定义变量名只能包含小写字母")
+		}
+		if label == "" {
+			return nil, errors.New("自定义变量显示名称不能为空")
+		}
+		if seen[key] {
+			return nil, errors.New("自定义变量名不能重复")
+		}
+		seen[key] = true
+		result = append(result, store.CustomVariable{Key: key, Label: label})
+	}
+	return result, nil
+}
+
 func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO {
+	vars := settings.CustomVariables
+	if vars == nil {
+		vars = []store.CustomVariable{}
+	}
 	dto := settingsDTO{
 		MaxRecordingConcurrency:        settings.MaxRecordingConcurrency,
 		MaxConvertConcurrency:          settings.MaxConvertConcurrency,
@@ -594,6 +668,9 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 		AutoDeleteOriginalAfterConvert: settings.AutoDeleteOriginalAfterConvert,
 		AutoDeleteConvertedAfterSend:   settings.AutoDeleteConvertedAfterSend,
 		AutoDeleteOriginalAfterSend:    settings.AutoDeleteOriginalAfterSend,
+		FilenameTemplate:               settings.FilenameTemplate,
+		DescriptionTemplate:            settings.DescriptionTemplate,
+		CustomVariables:                vars,
 	}
 	if dto.AutoDeleteOriginalAfterConvert {
 		dto.AutoDeleteOriginalAfterSend = false
@@ -1281,6 +1358,14 @@ func (s *Server) testTelegramTarget(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
+func cloneStringMap(values map[string]string) map[string]string {
+	result := make(map[string]string, len(values))
+	for key, value := range values {
+		result[key] = value
+	}
+	return result
+}
+
 func targetToDTO(target store.Target, status recorder.RoomStatus, ok bool) targetDTO {
 	dto := targetDTO{
 		ID:                             target.ID,
@@ -1292,6 +1377,7 @@ func targetToDTO(target store.Target, status recorder.RoomStatus, ok bool) targe
 		AutoDeleteOriginalAfterConvert: target.AutoDeleteOriginalAfterConvert,
 		AutoDeleteConvertedAfterSend:   target.AutoDeleteConvertedAfterSend,
 		AutoDeleteOriginalAfterSend:    target.AutoDeleteOriginalAfterSend,
+		CustomVariables:                cloneStringMap(target.CustomVariables),
 		CreatedAt:                      target.CreatedAt,
 	}
 	if !ok {

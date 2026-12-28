@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -148,7 +149,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 
 	var fetched settingsResponse
 	app.mustJSON(http.MethodGet, "/api/settings", nil, http.StatusOK, &fetched)
-	if fetched != updated {
+	if !reflect.DeepEqual(fetched, updated) {
 		t.Fatalf("重新读取设置不一致: got=%+v want=%+v", fetched, updated)
 	}
 
@@ -157,7 +158,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 	restarted := newTestAppAt(t, dataDir)
 	var persisted settingsResponse
 	restarted.mustJSON(http.MethodGet, "/api/settings", nil, http.StatusOK, &persisted)
-	if persisted != updated {
+	if !reflect.DeepEqual(persisted, updated) {
 		t.Fatalf("重启后设置未持久化: got=%+v want=%+v", persisted, updated)
 	}
 }

@@ -228,30 +228,37 @@ type settingsResponse struct {
 	AutoDeleteOriginalAfterConvert bool   `json:"auto_delete_original_after_convert"`
 	AutoDeleteConvertedAfterSend   bool   `json:"auto_delete_converted_after_send"`
 	AutoDeleteOriginalAfterSend    bool   `json:"auto_delete_original_after_send"`
-	FFmpegStatus                   string `json:"ffmpeg_status"`
-	FFmpegAvailable                bool   `json:"ffmpeg_available"`
+	FilenameTemplate               string `json:"filename_template"`
+	DescriptionTemplate            string `json:"description_template"`
+	CustomVariables                []struct {
+		Key   string `json:"key"`
+		Label string `json:"label"`
+	} `json:"custom_variables"`
+	FFmpegStatus    string `json:"ffmpeg_status"`
+	FFmpegAvailable bool   `json:"ffmpeg_available"`
 }
 
 type targetResponse struct {
-	ID                             int64  `json:"id"`
-	URL                            string `json:"url"`
-	Enabled                        bool   `json:"enabled"`
-	TelegramAccountID              int64  `json:"telegram_account_id"`
-	TelegramTargetID               int64  `json:"telegram_target_id"`
-	MonitorIntervalSeconds         *int   `json:"monitor_interval_seconds"`
-	AutoDeleteOriginalAfterConvert *bool  `json:"auto_delete_original_after_convert"`
-	AutoDeleteConvertedAfterSend   *bool  `json:"auto_delete_converted_after_send"`
-	AutoDeleteOriginalAfterSend    *bool  `json:"auto_delete_original_after_send"`
-	CreatedAt                      int64  `json:"created_at"`
-	Platform                       string `json:"platform"`
-	HostName                       string `json:"host_name"`
-	RoomName                       string `json:"room_name"`
-	Live                           bool   `json:"live"`
-	Listening                      bool   `json:"listening"`
-	Recording                      bool   `json:"recording"`
-	RecordingPreparing             bool   `json:"recording_preparing"`
-	Initializing                   bool   `json:"initializing"`
-	LastError                      string `json:"last_error"`
+	ID                             int64             `json:"id"`
+	URL                            string            `json:"url"`
+	Enabled                        bool              `json:"enabled"`
+	TelegramAccountID              int64             `json:"telegram_account_id"`
+	TelegramTargetID               int64             `json:"telegram_target_id"`
+	MonitorIntervalSeconds         *int              `json:"monitor_interval_seconds"`
+	AutoDeleteOriginalAfterConvert *bool             `json:"auto_delete_original_after_convert"`
+	AutoDeleteConvertedAfterSend   *bool             `json:"auto_delete_converted_after_send"`
+	AutoDeleteOriginalAfterSend    *bool             `json:"auto_delete_original_after_send"`
+	CustomVariables                map[string]string `json:"custom_variables"`
+	CreatedAt                      int64             `json:"created_at"`
+	Platform                       string            `json:"platform"`
+	HostName                       string            `json:"host_name"`
+	RoomName                       string            `json:"room_name"`
+	Live                           bool              `json:"live"`
+	Listening                      bool              `json:"listening"`
+	Recording                      bool              `json:"recording"`
+	RecordingPreparing             bool              `json:"recording_preparing"`
+	Initializing                   bool              `json:"initializing"`
+	LastError                      string            `json:"last_error"`
 }
 
 type sendProgressResponse struct {

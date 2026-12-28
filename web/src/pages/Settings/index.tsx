@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
 import {
   Tooltip,
   TooltipContent,
@@ -15,12 +16,13 @@ import {
 } from '@/components/ui/tooltip';
 import {
   api,
+  type CustomVariable,
   type Settings,
   type TargetDisplayMode,
 } from '@/services/api';
 import { errorMessage, formatBytes } from '@/utils/format';
 import { cn } from '@/lib/utils';
-import { Loader2, Save } from 'lucide-react';
+import { Loader2, Plus, Save, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
@@ -38,9 +40,61 @@ interface SettingsFormValues {
   auto_delete_original_after_convert: boolean;
   auto_delete_converted_after_send: boolean;
   auto_delete_original_after_send: boolean;
+  filename_template: string;
+  description_template: string;
 }
 
 type FfmpegMode = 'auto' | 'manual';
+
+interface TemplateVariable {
+  token: string;
+  label: string;
+}
+
+const DEFAULT_FILENAME_TEMPLATE =
+  '[{四位年}-{月}-{日} {时}-{分}-{秒}][{主播名}][{房间名}]';
+const DEFAULT_DESCRIPTION_TEMPLATE = '{主播名} - {房间名}\n{文件名}';
+
+const TEMPLATE_VARIABLES: TemplateVariable[] = [
+  { token: '{主播名}', label: '主播名' },
+  { token: '{房间名}', label: '房间名' },
+  { token: '{平台}', label: '平台' },
+  { token: '{四位年}', label: '四位年' },
+  { token: '{月}', label: '月 (01)' },
+  { token: '{日}', label: '日 (01)' },
+  { token: '{日期-天}', label: '日期-天 (2026-1-1)' },
+  { token: '{日期-秒}', label: '日期-秒 (2026-1-1 12:00:10)' },
+  { token: '{时}', label: '时 (00-23)' },
+  { token: '{分}', label: '分 (00-59)' },
+  { token: '{秒}', label: '秒 (00-59)' },
+  { token: '{时间}', label: '时间 (12:00:10)' },
+  { token: '{时间戳}', label: 'Unix 时间戳' },
+  { token: '{日期紧凑}', label: '日期紧凑 (20260101)' },
+];
+
+function TemplateVariableList({
+  variables,
+}: {
+  variables: TemplateVariable[];
+}) {
+  if (variables.length === 0) {
+    return null;
+  }
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {variables.map((variable) => (
+        <span
+          key={variable.token}
+          className="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-1 text-xs"
+          title={variable.label}
+        >
+          <code className="font-mono">{variable.token}</code>
+          <span className="text-muted-foreground">{variable.label}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
 
 const SINGLE_FILE_SIZE_MIN = 10;
 const SINGLE_FILE_SIZE_MAX = 95;
@@ -74,9 +128,12 @@ export default function SettingsPage() {
       auto_delete_original_after_convert: false,
       auto_delete_converted_after_send: false,
       auto_delete_original_after_send: false,
+      filename_template: DEFAULT_FILENAME_TEMPLATE,
+      description_template: DEFAULT_DESCRIPTION_TEMPLATE,
     },
   });
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [customVariables, setCustomVariables] = useState<CustomVariable[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<
     'preferences' | 'basic' | 'monitor' | null
@@ -88,6 +145,7 @@ export default function SettingsPage() {
     try {
       const data = await api.getSettings();
       setSettings(data);
+      setCustomVariables(data.custom_variables ?? []);
       setFfmpegMode(data.ffmpeg_path ? 'manual' : 'auto');
       form.reset({
         max_recording_concurrency: data.max_recording_concurrency,
@@ -105,6 +163,9 @@ export default function SettingsPage() {
         auto_delete_original_after_send: data.auto_delete_original_after_convert
           ? false
           : data.auto_delete_original_after_send,
+        filename_template: data.filename_template || DEFAULT_FILENAME_TEMPLATE,
+        description_template:
+          data.description_template ?? DEFAULT_DESCRIPTION_TEMPLATE,
       });
     } catch (error) {
       toast.error(errorMessage(error));
@@ -136,6 +197,11 @@ export default function SettingsPage() {
           settings?.auto_delete_converted_after_send ?? false,
         auto_delete_original_after_send:
           settings?.auto_delete_original_after_send ?? false,
+        filename_template:
+          settings?.filename_template ?? DEFAULT_FILENAME_TEMPLATE,
+        description_template:
+          settings?.description_template ?? DEFAULT_DESCRIPTION_TEMPLATE,
+        custom_variables: settings?.custom_variables ?? [],
       });
       setSettings(data);
       form.setValue('send_target_display_mode', data.send_target_display_mode);
@@ -148,6 +214,29 @@ export default function SettingsPage() {
   });
 
   const handleSaveBasic = form.handleSubmit(async (values) => {
+    const normalizedVariables: CustomVariable[] = [];
+    const seenKeys = new Set<string>();
+    for (const variable of customVariables) {
+      const key = variable.key.trim();
+      const label = variable.label.trim();
+      if (!key && !label) {
+        continue;
+      }
+      if (!/^[a-z]+$/.test(key)) {
+        toast.error('自定义变量名只能包含小写字母');
+        return;
+      }
+      if (!label) {
+        toast.error('自定义变量显示名称不能为空');
+        return;
+      }
+      if (seenKeys.has(key)) {
+        toast.error('自定义变量名不能重复');
+        return;
+      }
+      seenKeys.add(key);
+      normalizedVariables.push({ key, label });
+    }
     setSaving('basic');
     try {
       const data = await api.updateSettings({
@@ -181,8 +270,15 @@ export default function SettingsPage() {
           settings?.auto_delete_converted_after_send ?? false,
         auto_delete_original_after_send:
           settings?.auto_delete_original_after_send ?? false,
+        filename_template:
+          values.filename_template?.trim() || DEFAULT_FILENAME_TEMPLATE,
+        description_template: values.description_template ?? '',
+        custom_variables: normalizedVariables,
       });
       setSettings(data);
+      setCustomVariables(data.custom_variables ?? []);
+      form.setValue('filename_template', data.filename_template);
+      form.setValue('description_template', data.description_template);
       setFfmpegMode(data.ffmpeg_path ? 'manual' : 'auto');
       form.setValue(
         'max_recording_concurrency',
@@ -246,6 +342,11 @@ export default function SettingsPage() {
         )
           ? false
           : Boolean(values.auto_delete_original_after_send),
+        filename_template:
+          settings?.filename_template ?? DEFAULT_FILENAME_TEMPLATE,
+        description_template:
+          settings?.description_template ?? DEFAULT_DESCRIPTION_TEMPLATE,
+        custom_variables: settings?.custom_variables ?? [],
       });
       setSettings(data);
       form.setValue(
@@ -311,6 +412,21 @@ export default function SettingsPage() {
       'auto_delete_original_after_send',
     ),
   };
+  const customTokenVariables = customVariables
+    .map((variable): TemplateVariable | null => {
+      const key = variable.key.trim();
+      if (!/^[a-z]+$/.test(key)) {
+        return null;
+      }
+      return { token: `{${key}}`, label: variable.label.trim() || key };
+    })
+    .filter((variable): variable is TemplateVariable => variable !== null);
+  const filenameVariables = [...TEMPLATE_VARIABLES, ...customTokenVariables];
+  const descriptionVariables = [
+    ...TEMPLATE_VARIABLES,
+    { token: '{文件名}', label: '文件名' },
+    ...customTokenVariables,
+  ];
 
   return (
     <div className="mx-auto w-full max-w-6xl">
@@ -616,6 +732,108 @@ export default function SettingsPage() {
                             </span>
                           </div>
                         </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="rounded-lg border">
+                    <div className="flex h-10 items-center border-b bg-muted/50 px-4 text-sm font-medium">
+                      文件名与描述
+                    </div>
+                    <div className="flex flex-col gap-4 p-4">
+                      <div className="flex flex-col gap-2 px-1">
+                        <Label htmlFor="filename-template">文件名</Label>
+                        <Textarea
+                          id="filename-template"
+                          className="min-h-24 resize-y"
+                          {...form.register('filename_template')}
+                        />
+                        <TemplateVariableList variables={filenameVariables} />
+                      </div>
+                      <div className="flex flex-col gap-2 px-1">
+                        <Label htmlFor="description-template">描述</Label>
+                        <Textarea
+                          id="description-template"
+                          className="min-h-24 resize-y"
+                          {...form.register('description_template')}
+                        />
+                        <TemplateVariableList
+                          variables={descriptionVariables}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-3 border-t px-1 pt-4">
+                        <div className="flex items-center justify-between gap-4">
+                          <Label>自定义变量</Label>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              setCustomVariables([
+                                ...customVariables,
+                                { key: '', label: '' },
+                              ])
+                            }
+                          >
+                            <Plus />
+                            添加变量
+                          </Button>
+                        </div>
+                        {customVariables.length > 0 ? (
+                          <div className="flex flex-col gap-2">
+                            {customVariables.map((variable, index) => (
+                              <div
+                                key={index}
+                                className="flex items-center gap-2"
+                              >
+                                <Input
+                                  aria-label="变量名"
+                                  placeholder="变量名 (小写字母)"
+                                  className="w-40"
+                                  value={variable.key}
+                                  onChange={(event) => {
+                                    const next = [...customVariables];
+                                    next[index] = {
+                                      ...next[index],
+                                      key: event.target.value,
+                                    };
+                                    setCustomVariables(next);
+                                  }}
+                                />
+                                <span className="text-muted-foreground">
+                                  :
+                                </span>
+                                <Input
+                                  aria-label="显示名称"
+                                  placeholder="显示名称"
+                                  value={variable.label}
+                                  onChange={(event) => {
+                                    const next = [...customVariables];
+                                    next[index] = {
+                                      ...next[index],
+                                      label: event.target.value,
+                                    };
+                                    setCustomVariables(next);
+                                  }}
+                                />
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  aria-label="删除变量"
+                                  onClick={() =>
+                                    setCustomVariables(
+                                      customVariables.filter(
+                                        (_, itemIndex) => itemIndex !== index,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  <Trash2 />
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                   </div>

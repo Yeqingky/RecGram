@@ -20,6 +20,7 @@ import (
 	"github.com/Yeqingky/RecGram/internal/recorder"
 	"github.com/Yeqingky/RecGram/internal/store"
 	"github.com/Yeqingky/RecGram/internal/telegram"
+	"github.com/Yeqingky/RecGram/internal/templating"
 )
 
 // Server 聚合录制管理、Telegram 服务与 HTTP API.
@@ -85,6 +86,10 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		log.Printf("首次启动登录账号: 用户名: %s, 密码: %s", auth.username, initialPassword)
 	}
 	s.auth = auth
+	initialSettings, settingsErr := st.GetSettings()
+	if settingsErr != nil {
+		log.Printf("读取设置失败: %v", settingsErr)
+	}
 	rec, err := recorder.NewManager(recorder.Options{
 		OutputDir: filepath.Join(dataDir, "recordings"),
 		Interval:  interval,
@@ -92,19 +97,27 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		OnChange: func() {
 			s.triggerQueueUpdate()
 		},
-		NewLive: bililive.New,
+		NewLive:          bililive.New,
+		FilenameTemplate: initialSettings.FilenameTemplate,
+		TargetVariables: func(url string) map[string]string {
+			target, err := st.GetTargetByURL(url)
+			if err != nil {
+				return nil
+			}
+			return target.CustomVariables
+		},
 	})
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	s.rec = rec
-	if settings, err := st.GetSettings(); err == nil {
-		if settings.MonitorIntervalSeconds > 0 {
-			rec.SetDefaultInterval(time.Duration(settings.MonitorIntervalSeconds) * time.Second)
+	if settingsErr == nil {
+		if initialSettings.MonitorIntervalSeconds > 0 {
+			rec.SetDefaultInterval(time.Duration(initialSettings.MonitorIntervalSeconds) * time.Second)
 		}
-		rec.SetMaxRecordings(settings.MaxRecordingConcurrency)
-		rec.SetPartSizeLimit(settings.SingleFileSizeLimitBytes())
+		rec.SetMaxRecordings(initialSettings.MaxRecordingConcurrency)
+		rec.SetPartSizeLimit(initialSettings.SingleFileSizeLimitBytes())
 	}
 	s.tg = telegram.NewService(ctx, st)
 	if accounts, err := st.ListTelegramAccounts(); err != nil {
@@ -1134,6 +1147,14 @@ func (s *Server) sendRecording(ctx context.Context, rec store.Recording, setting
 	if path, err := ffmpeg.Resolve(ctx, settings.FFmpegPath); err == nil {
 		ffmpegPath = path
 	}
+	customVariables := map[string]string{}
+	if target, err := s.st.GetTargetByURL(rec.TargetURL); err == nil {
+		customVariables = target.CustomVariables
+	}
+	recordingTime := time.Unix(rec.CreatedAt, 0)
+	if rec.CreatedAt <= 0 {
+		recordingTime = time.Now()
+	}
 	for index, output := range outputs {
 		if output.Sent {
 			continue
@@ -1161,7 +1182,10 @@ func (s *Server) sendRecording(ctx context.Context, rec store.Recording, setting
 				current.Speed = progress.Speed
 			})
 		}
-		caption := fmt.Sprintf("%s - %s\n%s", rec.HostName, rec.RoomName, filepath.Base(output.Path))
+		filename := filepath.Base(output.Path)
+		caption := templating.Render(settings.DescriptionTemplate, templating.DescriptionVariables(
+			recordingTime, rec.Platform, rec.HostName, rec.RoomName, filename, customVariables,
+		))
 		if strings.EqualFold(filepath.Ext(output.Path), ".mp4") {
 			var meta telegram.VideoMeta
 			if ffmpegPath != "" {

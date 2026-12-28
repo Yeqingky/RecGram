@@ -10,6 +10,7 @@
 - `internal/recorder/`: 监听目标管理与开播自动录制.
 - `internal/stream/`: FLV 解析录制与 HLS (TS/fMP4) 录制, 按设置的单文件大小上限分片.
 - `internal/ffmpeg/`: FFmpeg 自动检测、MP4 无损封装与分片合并.
+- `internal/templating/`: 文件名与发送描述模板的变量渲染.
 - `internal/telegram/`: 基于 `gotd/td` 的多账号登录与文件/文本发送.
 - `internal/server/`: HTTP API, 录制事件落库与录制/转码/发送队列.
 - `internal/store/`: SQLite 表结构与数据访问.
@@ -40,11 +41,11 @@
 - `POST /api/auth/login`, `GET /api/auth/status`: 管理员登录与登录状态查询, 登录成功设置有效期 30 天的 `recgram_session` HttpOnly Cookie; 除健康检查与这两个接口外, 所有 `/api` 路由均需携带有效 Cookie.
 - `GET /api/events/targets`: SSE 每 5 秒推送一次监听目标列表及主播、房间与运行状态快照, 连接建立时立即推送一次, 监听目标新增、编辑、启停与删除后立即推送.
 - `GET /api/events/task-queue`: SSE 仅推送进行中与排队中任务的动态字段 (`queue_task_id`、`state`、`status`、`error`、`file_size`、`finished_at`、`retryable`、`send_progress`) 及 `meta_version`, 不包含历史任务和文件名等静态字段; 前端通过 `GET /api/task-queue` 获取静态元数据与历史任务, 并在 `meta_version` 变化时重新拉取; 每秒轮询只构建进行中与排队中的轻量动态队列, 不执行队列同步、历史查询与关联历史重试判断.
-- `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的 `monitor_interval_seconds` 与自动清理覆盖项 `auto_delete_original_after_convert`、`auto_delete_converted_after_send`、`auto_delete_original_after_send`.
+- `GET /api/targets`, `POST /api/targets`, `PATCH /api/targets/:id`, `PUT /api/targets/:id/config`, `DELETE /api/targets/:id`: 监听目标管理与独立配置, `PATCH` 支持 `enabled` 与 `telegram_account_id`/`telegram_target_id`, `PUT .../config` 更新该目标的 `monitor_interval_seconds`、自动清理覆盖项 `auto_delete_original_after_convert`、`auto_delete_converted_after_send`、`auto_delete_original_after_send` 与自定义变量值 `custom_variables`.
 - `POST /api/recordings/:id/retry`: 失败或未发送的发送历史任务重试上传, 可选请求体 `queue_task_id` 指定复用的发送队列任务行 (未指定时复用最近一条), 重试时该任务行重置为排队中而不新建任务行.
 - `GET /api/task-queue`: 返回 `recording` / `convert` / `send` 三个队列, 每个包含 `active` (进行中)、`queued` (排队中) 与 `history` (已完成历史) 列表; 任务带有独立于内部自增 ID 的 6 位随机 `task_code` (小写字母与数字); 进行中的发送任务带有 `send_progress` (`sent_files`、`total_files`、`uploaded`、`total`、`speed`), 表示已发送文件数量与当前文件上传进度; 同时返回按 `task_code` 分组的 `associations` 关联任务列表供二级弹窗直接展示.
 - `GET /api/task-queue/:code`: 按 6 位随机 `task_code` 返回该录制任务及关联的转码/发送任务状态.
-- `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持全局队列设置 `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), 单文件大小设置 `premium_4gb_upload` (Premium 大文件上传开关, 默认开启) 与 `single_file_size_percent` (10-95, 默认 90), 偏好设置 `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path`, 监听默认配置 `monitor_interval_seconds` (1-3600, 默认 30) 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态; FFmpeg 路径与版本号检测结果按配置缓存, 保存设置时使缓存失效.
+- `GET /api/settings`, `PUT /api/settings`: 设置读取与保存, 支持全局队列设置 `max_recording_concurrency` (0-16, 0 不限制, 默认 0), `max_convert_concurrency` (0-16, 0 不限制, 默认 1), `max_send_concurrency` (0-16, 0 不限制, 默认 0), `queue_cleanup_days` (1-365, 默认 7), 单文件大小设置 `premium_4gb_upload` (Premium 大文件上传开关, 默认开启) 与 `single_file_size_percent` (10-95, 默认 90), 偏好设置 `send_target_display_mode` (`name`/`id`, 默认 `name`), `ffmpeg_path`, 监听默认配置 `monitor_interval_seconds` (1-3600, 默认 30) 与自动清理开关 `auto_delete_original_after_convert`, `auto_delete_converted_after_send`, `auto_delete_original_after_send`; 同时开启 1 与 3 时返回错误拦截; 返回 FFmpeg 检测状态; FFmpeg 路径与版本号检测结果按配置缓存, 保存设置时使缓存失效; 支持 `filename_template`、`description_template` 与 `custom_variables` 模板配置.
 - `GET /api/telegram/accounts`, `POST /api/telegram/accounts`, `PUT /api/telegram/accounts/:id`, `DELETE /api/telegram/accounts/:id`: Telegram 账号管理; 前端账号列表右侧操作区打开发送目标二级弹窗.
 - `POST /api/telegram/accounts/:id/refresh`: 主动从 Telegram 刷新并持久化账号登录状态.
 - `POST /api/telegram/accounts/:id/login/start`, `POST /api/telegram/accounts/:id/login/code`, `POST /api/telegram/accounts/:id/login/password`: 用户账号登录流程.
@@ -54,6 +55,7 @@
 
 - 支持 bililive-go 的全部直播平台; 抖音平台由项目内 Go 实现直接请求抖音直播页面与 `webcast/room/web/enter` 接口, 参考 bililive-go v0.7.x, biliLive-tools 与 DouyinLiveRecorder 的实现思路, 文件头保留来源说明.
 - FLV、HLS TS 与 HLS fMP4 在录制落盘时按普通账号单文件大小上限分片, 上限为 2000 MiB 乘以 `single_file_size_percent`% (默认 90%, 即 1800 MiB); 超大 HLS TS 媒体段按 188 字节包边界切分, 超大单个 HLS fMP4 媒体段会报错; 每条数据库录制记录保存有序原始分片和有序发送输出; 流录制异常结束时录制记录、录制队列与发送历史记录失败状态与错误信息; FFmpeg 可用时先写入 `.part-*.mp4` 临时文件, 完成后 fsync 并原子改名到最终路径, 失败或中断时删除临时文件, 服务启动时清理残留的 `.part-*.mp4`、`.concat-*.txt` 与录制目录中的 `.hls-segment-*.tmp`; FFmpeg 无损封装为 MP4 (`-c copy -movflags +faststart`), 开启 `premium_4gb_upload` 的 Telegram Premium 账号按 `1+2, 3+4` 配对合并且合并后不超过 4000 MiB 乘以该百分比 (默认 3600 MiB), 未检测到 FFmpeg 或转换失败时发送原始分片.
+- 设置页基础配置最后提供"文件名与描述"模板: 文件名模板用于录制输出文件名 (默认 `[{四位年}-{月}-{日} {时}-{分}-{秒}][{主播名}][{房间名}]`), 描述模板用于发送附带文字 (默认 `{主播名} - {房间名}\n{文件名}`); 内置变量包含 `{主播名}`、`{房间名}`、`{平台}`、`{四位年}`、`{月}`、`{日}`、`{日期-天}`、`{日期-秒}`、`{时}`、`{分}`、`{秒}`、`{时间}`、`{时间戳}`、`{日期紧凑}`, 描述额外支持 `{文件名}`; 自定义变量由小写字母变量名与任意显示名称组成, 监听目标编辑页基础配置按显示名称渲染输入框, 模板通过 `{key}` 引用目标值.
 - 队列管理 (最大录制/转码/发送并发, 0 不限制; 定期清理已完成队列天数) 与单文件大小设置 (Premium 大文件上传开关, 单文件大小百分比输入与描述中的普通账号和 Premium 预估文件大小) 位于设置页基础配置且为全局设置; 同一录制任务的分片逐个转换并按序上传, 不同发送任务可并发执行.
 - 设置页监听默认配置中的自动清理以开关控制: 转码完成后自动删除原始文件, 发送完成后自动删除转码文件, 发送完成后自动删除原始文件; 开启第一项后第三项自动关闭并禁用, 后端同时拦截两项同时开启; 每个监听目标可在编辑弹窗中覆盖自动清理选项, 仅在对应阶段成功完成后按开关删除文件.
 - 设置页顶部"偏好"中的"显示偏好"支持设置发送目标的显示方式 (`name` 显示频道/群组名称, `id` 显示会话 ID), 应用于监听目标"发送到"选择器与 Telegram 账号发送目标列表.

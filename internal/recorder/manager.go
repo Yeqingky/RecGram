@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Yeqingky/RecGram/internal/stream"
+	"github.com/Yeqingky/RecGram/internal/templating"
 )
 
 var (
@@ -64,11 +65,13 @@ type RoomStatus struct {
 
 // Options 是录制管理器配置.
 type Options struct {
-	OutputDir string
-	Interval  time.Duration
-	OnRecord  func(RecordingEvent)
-	OnChange  func()
-	NewLive   LiveFactory
+	OutputDir        string
+	Interval         time.Duration
+	OnRecord         func(RecordingEvent)
+	OnChange         func()
+	NewLive          LiveFactory
+	FilenameTemplate string
+	TargetVariables  func(url string) map[string]string
 }
 
 // Manager 管理监听目标及其录制循环.
@@ -81,6 +84,10 @@ type Manager struct {
 	newLive       LiveFactory
 	ctx           context.Context
 	cancel        context.CancelFunc
+
+	templateMu       sync.RWMutex
+	filenameTemplate string
+	targetVariables  func(url string) map[string]string
 
 	mu      sync.Mutex
 	runners map[string]*runner
@@ -113,18 +120,50 @@ func NewManager(opts Options) (*Manager, error) {
 		interval = 30 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	filenameTemplate := opts.FilenameTemplate
+	if strings.TrimSpace(filenameTemplate) == "" {
+		filenameTemplate = templating.DefaultFilenameTemplate
+	}
 	return &Manager{
 		outputDir:        outputDir,
 		interval:         interval,
 		onRecord:         opts.OnRecord,
 		onChange:         opts.OnChange,
 		newLive:          opts.NewLive,
+		filenameTemplate: filenameTemplate,
+		targetVariables:  opts.TargetVariables,
 		ctx:              ctx,
 		cancel:           cancel,
 		runners:          make(map[string]*runner),
 		activeRecordings: make(map[string]bool),
 		queuedSet:        make(map[string]bool),
 	}, nil
+}
+
+// SetFilenameTemplate 更新录制文件名模板.
+func (m *Manager) SetFilenameTemplate(template string) {
+	if strings.TrimSpace(template) == "" {
+		template = templating.DefaultFilenameTemplate
+	}
+	m.templateMu.Lock()
+	m.filenameTemplate = template
+	m.templateMu.Unlock()
+}
+
+func (m *Manager) currentFilenameTemplate() string {
+	m.templateMu.RLock()
+	defer m.templateMu.RUnlock()
+	return m.filenameTemplate
+}
+
+func (m *Manager) targetVariableValues(url string) map[string]string {
+	m.templateMu.RLock()
+	fn := m.targetVariables
+	m.templateMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(url)
 }
 
 // SetOnRecord 设置录制结束回调.
@@ -636,7 +675,8 @@ func (r *runner) recordLoop(recCtx context.Context, done chan struct{}, hostName
 		finalErr = errors.New("未找到可用的直播流")
 		return
 	}
-	basePath, err := buildOutputBase(r.output, r.platform, hostName, roomName, time.Now())
+	basePath, err := buildOutputBase(r.output, r.platform, hostName, roomName, time.Now(),
+		r.manager.currentFilenameTemplate(), r.manager.targetVariableValues(r.url))
 	if err != nil {
 		finalErr = err
 		return
@@ -818,14 +858,10 @@ func pickStream(streams []*StreamInfo) *StreamInfo {
 	return valid[0]
 }
 
-func buildOutputBase(outputDir, platform, hostName, roomName string, now time.Time) (string, error) {
+func buildOutputBase(outputDir, platform, hostName, roomName string, now time.Time, filenameTemplate string, customVariables map[string]string) (string, error) {
 	host := sanitizeFilename(hostName)
 	if host == "" {
 		host = "未知主播"
-	}
-	room := sanitizeFilename(roomName)
-	if room == "" {
-		room = "未知直播间"
 	}
 	platformDir := sanitizeFilename(platform)
 	if platformDir == "" {
@@ -835,7 +871,14 @@ func buildOutputBase(outputDir, platform, hostName, roomName string, now time.Ti
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	base := fmt.Sprintf("[%s][%s][%s]", now.Format("2006-01-02 15-04-05"), host, room)
+	values := templating.FilenameVariables(now, platform, hostName, roomName, customVariables)
+	base := sanitizeFilename(templating.Render(filenameTemplate, values))
+	if base == "" || base == "." || base == ".." {
+		base = sanitizeFilename(templating.Render(templating.DefaultFilenameTemplate, values))
+	}
+	if base == "" || base == "." || base == ".." {
+		base = "unknown"
+	}
 	path := filepath.Join(dir, base)
 	for index := 1; outputBaseExists(path); index++ {
 		path = filepath.Join(dir, fmt.Sprintf("%s_%d", base, index))

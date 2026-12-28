@@ -37,6 +37,72 @@ func insertRetryTestRecording(t *testing.T, st *Store, path string) int64 {
 	return id
 }
 
+func TestSettingsTemplatesAndCustomVariables(t *testing.T) {
+	st := openTestStore(t)
+	defaults, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取默认设置失败: %v", err)
+	}
+	if defaults.FilenameTemplate != "[{四位年}-{月}-{日} {时}-{分}-{秒}][{主播名}][{房间名}]" {
+		t.Fatalf("默认文件名模板异常: %q", defaults.FilenameTemplate)
+	}
+	if defaults.DescriptionTemplate != "{主播名} - {房间名}\n{文件名}" {
+		t.Fatalf("默认描述模板异常: %q", defaults.DescriptionTemplate)
+	}
+	if len(defaults.CustomVariables) != 0 {
+		t.Fatalf("默认自定义变量应为空: %+v", defaults.CustomVariables)
+	}
+	defaults.FilenameTemplate = "[{tag}]-{日期-天}"
+	defaults.DescriptionTemplate = "{tag}\n{文件名}"
+	defaults.CustomVariables = []CustomVariable{{Key: "tag", Label: "主播名"}}
+	if err := st.SaveSettings(defaults); err != nil {
+		t.Fatalf("保存模板设置失败: %v", err)
+	}
+	loaded, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("读取模板设置失败: %v", err)
+	}
+	if loaded.FilenameTemplate != "[{tag}]-{日期-天}" ||
+		loaded.DescriptionTemplate != "{tag}\n{文件名}" ||
+		len(loaded.CustomVariables) != 1 ||
+		loaded.CustomVariables[0] != (CustomVariable{Key: "tag", Label: "主播名"}) {
+		t.Fatalf("保存后的模板设置异常: %+v", loaded)
+	}
+}
+
+func TestTargetCustomVariablesPersistence(t *testing.T) {
+	st := openTestStore(t)
+	target, err := st.AddTarget("https://example.com/live", true)
+	if err != nil {
+		t.Fatalf("新增监听目标失败: %v", err)
+	}
+	if target.CustomVariables == nil || len(target.CustomVariables) != 0 {
+		t.Fatalf("新目标自定义变量应为空对象: %+v", target.CustomVariables)
+	}
+	config := TargetConfig{CustomVariables: map[string]string{"tag": "主播别名"}}
+	updated, err := st.SetTargetConfig(target.ID, config)
+	if err != nil {
+		t.Fatalf("更新目标自定义变量失败: %v", err)
+	}
+	if updated.CustomVariables["tag"] != "主播别名" {
+		t.Fatalf("目标自定义变量未保存: %+v", updated.CustomVariables)
+	}
+	preserved, err := st.SetTargetConfig(target.ID, TargetConfig{})
+	if err != nil {
+		t.Fatalf("仅更新其他配置失败: %v", err)
+	}
+	if preserved.CustomVariables["tag"] != "主播别名" {
+		t.Fatalf("未传入自定义变量时应保留原值: %+v", preserved.CustomVariables)
+	}
+	cleared, err := st.SetTargetConfig(target.ID, TargetConfig{CustomVariables: map[string]string{}})
+	if err != nil {
+		t.Fatalf("清空目标自定义变量失败: %v", err)
+	}
+	if len(cleared.CustomVariables) != 0 {
+		t.Fatalf("传入空对象应清空自定义变量: %+v", cleared.CustomVariables)
+	}
+}
+
 func TestRetryRecordingReusesSelectedSendTask(t *testing.T) {
 	st := openTestStore(t)
 	recID := insertRetryTestRecording(t, st, "/tmp/retry-a.flv")
