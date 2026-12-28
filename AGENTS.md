@@ -12,15 +12,18 @@
 - `internal/ffmpeg/`: FFmpeg 自动检测、MP4 无损封装与分片合并.
 - `internal/templating/`: 文件名与发送描述模板的变量渲染.
 - `internal/telegram/`: 基于 `gotd/td` 的多账号登录与文件/文本发送.
-- `internal/server/`: HTTP API, 录制事件落库与录制/转码/发送队列.
+- `main.go` 与 `web_embed.go`: 后端入口与内嵌 `web/dist` 前端资源, 同一端口提供 Web 页面与 `/api`.
+- `internal/server/`: HTTP API, 内嵌前端 SPA 托管, 录制事件落库与录制/转码/发送队列.
 - `internal/store/`: SQLite 表结构与数据访问.
 - `web/`: 前端, 使用 pnpm, React, Vite, React Router, Tailwind CSS, shadcn/ui, Lucide 图标, 要求 Node >= 22.
 - `web/vite.config.ts`: Vite 配置, 开发服务器监听 `8000` 端口并将 `/api` 代理到 `http://127.0.0.1:8080`, 可通过 `API_TARGET` 环境变量覆盖代理目标.
 - `web/pnpm-workspace.yaml`: pnpm 12 的 `allowBuilds` 配置.
 - `e2e/`: 后端端到端测试, 使用临时 SQLite 与 `httptest` 启动完整服务.
 - `web/e2e/` 与 `web/playwright.config.ts`: Playwright 浏览器端到端测试, 自动启动隔离后端与 Vite 开发服务器.
-- `Dockerfile` 与 `.dockerignore`: 多阶段构建后端 Docker 镜像, 支持 `linux/amd64` 与 `linux/arm64`.
-- `.github/workflows/release.yml`: 推送 `v*` tag 触发发布, 提取 `CHANGELOG.md` 对应版本内容创建 GitHub Release, 构建四平台二进制并推送多架构镜像到 GHCR.
+- `Dockerfile`, `docker-entrypoint.sh` 与 `.dockerignore`: 多阶段构建包含内嵌前端资源的后端 Docker 镜像, 支持 `linux/amd64` 与 `linux/arm64`; 启动时修正数据目录权限后以 `recgram` 用户运行.
+- `docker-compose.yml`: 直接拉取 GHCR 镜像启动 RecGram, 暴露 `8080` 端口并通过路径挂载 `./data:/data` 持久化数据, 同一端口提供前端与 API.
+- `web/dist/.gitkeep`: 保证未构建前端时 Go 嵌入目录存在; 本地 Go 构建前需执行 `cd web && pnpm build`, 发布工作流先构建前端产物再传给二进制与 Docker 构建.
+- `.github/workflows/release.yml`: 推送 `v*` tag 触发发布, 先构建前端并上传 `web-dist` 产物, 再构建内嵌前端的四平台二进制与多架构镜像并创建 GitHub Release.
 
 ## 常用命令
 
@@ -59,6 +62,7 @@
 - 队列管理 (最大录制/转码/发送并发, 0 不限制; 定期清理已完成队列天数) 与单文件大小设置 (Premium 大文件上传开关, 单文件大小百分比输入与描述中的普通账号和 Premium 预估文件大小) 位于设置页基础配置且为全局设置; 同一录制任务的分片逐个转换并按序上传, 不同发送任务可并发执行.
 - 设置页监听默认配置中的自动清理以开关控制: 转码完成后自动删除原始文件, 发送完成后自动删除转码文件, 发送完成后自动删除原始文件; 开启第一项后第三项自动关闭并禁用, 后端同时拦截两项同时开启; 每个监听目标可在编辑弹窗中覆盖自动清理选项, 仅在对应阶段成功完成后按开关删除文件.
 - 设置页顶部"偏好"中的"显示偏好"支持设置发送目标的显示方式 (`name` 显示频道/群组名称, `id` 显示会话 ID), 应用于监听目标"发送到"选择器与 Telegram 账号发送目标列表.
+- 发布二进制与 Docker 镜像内嵌 `web/dist` 前端资源, Go 后端在同一端口提供 SPA 静态托管 (未知非 `/api` 路径回退到 `index.html`) 与 `/api` 接口; 发布工作流先构建一次前端并上传 `web-dist` 产物供所有二进制与镜像任务复用.
 - 监听目标页面与任务队列页面通过 `useEventStream` 订阅 SSE 推送, 不再定时轮询; 监听目标 SSE 每 5 秒推送一次快照, 录制中显示 `录制中(时长)`, 前端基于 `last_start_time` 每秒本地计算已录制时长; 任务队列 SSE 只推送进行中与排队中任务的状态、错误、大小、结束时间与是否可重试等动态字段, 不推送历史任务; 历史任务以及文件名、主播、房间等静态字段由前端通过 `GET /api/task-queue` 获取并按 `queue_task_id` 合并, 静态元数据或历史任务变化时 SSE 的 `meta_version` 递增并触发前端重新请求.
 - 任务队列页面使用 shadcn Radix Tabs 分为录制队列、转码队列与发送队列, 每个队列按进行中、排队中、已完成历史排列; 内部录制/转码/发送任务使用自增整型 ID 并通过整型 `task_id` 关联录制根任务, 录制根任务额外生成唯一的 6 位随机编号 (小写字母与数字, 冲突自动重试) 存入 `queue_history.task_code` 供前端展示和查询, 点击任务卡片 (整行) 在二级弹窗查看该任务关联的其他队列任务状态; 录制中任务预生成并显示文件名; 队列状态使用与监听目标一致的圆点心跳样式 (绿/灰黑/黄/红); 发送队列进行中任务的"发送中"状态在鼠标悬停时于下方弹出进度浮层, 展示已发送文件数量与当前文件上传进度 (字节与速度); 发送历史支持失败或未发送任务重试, 重试复用当前发送队列任务行并重置为排队中, 不新建任务行.
 - 发送进度通过 gotd uploader 的 `WithProgress` 回调获取: 每个文件上传时记录已确认字节数并按时间差计算速度, 保存在服务内存中, 任务结束或服务重启后清空; 同一发送任务按顺序发送多个文件时, 文件数量按已发送输出计数, 上传进度显示当前文件.

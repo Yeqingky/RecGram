@@ -48,6 +48,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化服务失败: %v", err)
 	}
+	if assets := embeddedWebAssets(); assets != nil {
+		srv.SetWebAssets(assets)
+	}
 	defer srv.Close()
 	if err := srv.SyncTargets(); err != nil {
 		log.Fatalf("恢复监听目标失败: %v", err)

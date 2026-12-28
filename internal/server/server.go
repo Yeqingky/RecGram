@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,8 @@ type Server struct {
 	rec                      *recorder.Manager
 	tg                       *telegram.Service
 	router                   *gin.Engine
+	webFS                    fs.FS
+	webHandler               http.Handler
 	convertWake              chan struct{}
 	sendWake                 chan struct{}
 	targetWake               chan struct{}

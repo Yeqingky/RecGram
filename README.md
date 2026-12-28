@@ -58,18 +58,35 @@ pnpm dev
 ### Docker
 
 ```sh
+docker compose up -d
+```
+
+首次启动后查看日志获取管理员密码:
+
+```sh
+docker compose logs recgram
+```
+
+数据默认保存在当前目录的 `./data` 中. 也可以直接使用 `docker run`:
+
+```sh
 docker run -d --name recgram \
   -p 8080:8080 \
   -v recgram-data:/data \
-  ghcr.io/yeqingky/recgram:v0.1.0
+  ghcr.io/yeqingky/recgram:v0.1.1
 ```
 
 ### 构建
 
+先构建前端, 再构建内嵌前端资源的后端二进制:
+
 ```sh
+cd web && pnpm install && pnpm build
+cd ..
 go build -o recgram .
-cd web && pnpm build
 ```
+
+启动后访问 `http://127.0.0.1:8080`.
 
 ## 测试
 

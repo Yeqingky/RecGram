@@ -173,6 +173,7 @@ func (s *Server) setupRouter() {
 	protected.POST("/telegram/accounts/:id/targets", s.addTelegramTarget)
 	protected.DELETE("/telegram/targets/:id", s.deleteTelegramTarget)
 	protected.POST("/telegram/targets/:id/test", s.testTelegramTarget)
+	r.NoRoute(s.serveWeb)
 	s.router = r
 }
 

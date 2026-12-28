@@ -1,0 +1,22 @@
+services:
+  recgram:
+    image: ghcr.io/yeqingky/recgram:v0.1.1
+    container_name: recgram
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- http://127.0.0.1:8080/api/health >/dev/null || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1
+
+- Docker 镜像与发布二进制内嵌前端资源, 后端在同一端口同时提供 Web 页面与 `/api` 接口; 发布工作流先构建前端产物再分别传入四平台二进制与多架构镜像.
+- 新增 `docker-compose.yml` 与启动脚本 `docker-entrypoint.sh`.
+- Docker Compose 通过 `./data:/data` 路径挂载持久化数据, 启动脚本自动修正数据目录权限.
+
 ## v0.1.0
 
 - 初始化 Go 1.27.5 + Gin 后端与 `web/` 前端, 前端使用 pnpm, React, Vite, React Router, Tailwind CSS 与 shadcn/ui.
