@@ -890,17 +890,9 @@ func (s *Store) MarkRecordingReady(id int64, outputs []RecordingOutput) error {
 	return nil
 }
 
-// MarkRecordingOutputSent 保存单个上传输出已发送的状态.
-func (s *Store) MarkRecordingOutputSent(id int64, index int) error {
-	rec, err := s.GetRecording(id)
-	if err != nil {
-		return err
-	}
-	if index < 0 || index >= len(rec.Outputs) {
-		return errors.New("录制输出索引无效")
-	}
-	rec.Outputs[index].Sent = true
-	outputsJSON, err := json.Marshal(rec.Outputs)
+// SetRecordingOutputs 保存录制输出列表及其已发送状态.
+func (s *Store) SetRecordingOutputs(id int64, outputs []RecordingOutput) error {
+	outputsJSON, err := json.Marshal(outputs)
 	if err != nil {
 		return err
 	}
@@ -1742,7 +1734,7 @@ func (s *Store) GetSettings() (Settings, error) {
 	settings := Settings{
 		MaxRecordingConcurrency: 0,
 		MaxConvertConcurrency:   1,
-		MaxSendConcurrency:      0,
+		MaxSendConcurrency:      3,
 		QueueCleanupDays:        7,
 		Premium4GBUpload:        true,
 		SingleFileSizePercent:   DefaultSingleFileSizePercent,
@@ -1842,7 +1834,7 @@ func (s *Store) SaveSettings(settings Settings) error {
 	}
 	sendConcurrency := settings.MaxSendConcurrency
 	if sendConcurrency < 0 {
-		sendConcurrency = 0
+		sendConcurrency = 3
 	}
 	cleanupDays := settings.QueueCleanupDays
 	if cleanupDays < 1 {

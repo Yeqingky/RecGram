@@ -110,6 +110,7 @@ type worker struct {
 	errMu     sync.RWMutex
 	lastError string
 
+	authMu       sync.Mutex
 	loginSession *auth.Session
 }
 
@@ -169,6 +170,7 @@ func (w *worker) updateStatus(authorized bool, user *tg.User) {
 	}
 }
 
+// do 将命令交给 worker 并发执行, 授权检查与登录流程由 authMu 串行化.
 func (w *worker) do(ctx context.Context, fn func(context.Context, *telegram.Client, *worker) (any, error)) (any, error) {
 	cmd := command{ctx: ctx, fn: fn, result: make(chan commandResult, 1)}
 	select {
@@ -208,27 +210,18 @@ func (w *worker) run() {
 			NoUpdates:      true,
 		})
 		err := client.Run(w.ctx, func(ctx context.Context) error {
+			w.authMu.Lock()
 			w.loginSession = nil
 			syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			if _, err := w.ensureAuthorized(syncCtx, client, true); err != nil {
-				w.setError(err.Error())
+			_, syncErr := w.ensureAuthorizedLocked(syncCtx, client, true)
+			cancel()
+			w.authMu.Unlock()
+			if syncErr != nil {
+				w.setError(syncErr.Error())
 			} else {
 				w.setError("")
 			}
-			cancel()
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case cmd := <-w.cmds:
-					opCtx, cancel := context.WithCancel(cmd.ctx)
-					stop := context.AfterFunc(ctx, cancel)
-					value, cmdErr := cmd.fn(opCtx, client, w)
-					stop()
-					cancel()
-					cmd.result <- commandResult{value: value, err: cmdErr}
-				}
-			}
+			return w.serveCommands(ctx, client)
 		})
 		if w.ctx.Err() != nil {
 			return
@@ -246,7 +239,43 @@ func (w *worker) run() {
 	}
 }
 
+func (w *worker) serveCommands(ctx context.Context, client *telegram.Client) error {
+	var active sync.WaitGroup
+	defer active.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case cmd := <-w.cmds:
+			active.Add(1)
+			go func() {
+				defer active.Done()
+				w.executeCommand(ctx, client, cmd)
+			}()
+		}
+	}
+}
+
+func (w *worker) executeCommand(connCtx context.Context, client *telegram.Client, cmd command) {
+	if err := cmd.ctx.Err(); err != nil {
+		cmd.result <- commandResult{err: err}
+		return
+	}
+	opCtx, cancel := context.WithCancel(cmd.ctx)
+	stop := context.AfterFunc(connCtx, cancel)
+	value, cmdErr := cmd.fn(opCtx, client, w)
+	stop()
+	cancel()
+	cmd.result <- commandResult{value: value, err: cmdErr}
+}
+
 func (w *worker) ensureAuthorized(ctx context.Context, client *telegram.Client, allowBotLogin bool) (*auth.Status, error) {
+	w.authMu.Lock()
+	defer w.authMu.Unlock()
+	return w.ensureAuthorizedLocked(ctx, client, allowBotLogin)
+}
+
+func (w *worker) ensureAuthorizedLocked(ctx context.Context, client *telegram.Client, allowBotLogin bool) (*auth.Status, error) {
 	status, err := client.Auth().Status(ctx)
 	if err != nil {
 		return nil, err
@@ -861,7 +890,11 @@ func (s *Service) runLogin(ctx context.Context, accountID int64, fn func(context
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	value, err := w.do(opCtx, fn)
+	value, err := w.do(opCtx, func(clientCtx context.Context, client *telegram.Client, w *worker) (any, error) {
+		w.authMu.Lock()
+		defer w.authMu.Unlock()
+		return fn(clientCtx, client, w)
+	})
 	if err != nil {
 		return LoginResult{}, err
 	}

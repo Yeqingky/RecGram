@@ -19,7 +19,7 @@ func defaultSettingsPayload() map[string]any {
 	return map[string]any{
 		"max_recording_concurrency":          0,
 		"max_convert_concurrency":            1,
-		"max_send_concurrency":               0,
+		"max_send_concurrency":               3,
 		"queue_cleanup_days":                 7,
 		"premium_4gb_upload":                 true,
 		"single_file_size_percent":           90,
@@ -56,7 +56,7 @@ func TestHealthAndSettingsFlow(t *testing.T) {
 	app.mustJSON(http.MethodGet, "/api/settings", nil, http.StatusOK, &defaults)
 	if defaults.MaxRecordingConcurrency != 0 ||
 		defaults.MaxConvertConcurrency != 1 ||
-		defaults.MaxSendConcurrency != 0 ||
+		defaults.MaxSendConcurrency != 3 ||
 		defaults.QueueCleanupDays != 7 ||
 		!defaults.Premium4GBUpload ||
 		defaults.SingleFileSizePercent != 90 ||

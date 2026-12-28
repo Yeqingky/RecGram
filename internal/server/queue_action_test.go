@@ -30,8 +30,7 @@ func newQueueActionTestServer(t *testing.T, st *store.Store, svc *telegram.Servi
 		targetBroker:   newSSEBroker(),
 		queueBroker:    newSSEBroker(),
 		convertTasks:   make(map[int64]*activeTask),
-		sendTasks:      make(map[int64]*activeTask),
-		sendProgress:   make(map[int64]queueSendProgressDTO),
+		sendTasks:      make(map[int64]*activeSendTask),
 		convertBlocked: make(map[int64]time.Time),
 	}
 	t.Cleanup(func() {

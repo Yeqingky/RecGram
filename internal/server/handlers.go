@@ -842,7 +842,7 @@ func buildSettingsDTO(ctx context.Context, settings store.Settings) settingsDTO 
 		dto.MaxConvertConcurrency = 1
 	}
 	if dto.MaxSendConcurrency < 0 {
-		dto.MaxSendConcurrency = 0
+		dto.MaxSendConcurrency = 3
 	}
 	if dto.QueueCleanupDays < 1 {
 		dto.QueueCleanupDays = 7

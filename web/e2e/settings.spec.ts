@@ -4,7 +4,7 @@ import { login } from './auth';
 const defaultSettings = {
   max_recording_concurrency: 0,
   max_convert_concurrency: 1,
-  max_send_concurrency: 0,
+  max_send_concurrency: 3,
   queue_cleanup_days: 7,
   premium_4gb_upload: true,
   single_file_size_percent: 90,
@@ -30,6 +30,7 @@ test('设置页保存并持久化各项配置', async ({ page }) => {
   await expect(page.getByText('设置已保存').last()).toBeVisible();
 
   const basicConfig = page.locator('#basic-config');
+  await expect(page.locator('#max-send-concurrency')).toHaveValue('3');
   await page.locator('#max-recording-concurrency').fill('2');
   await page.locator('#max-convert-concurrency').fill('3');
   await page.locator('#max-send-concurrency').fill('4');

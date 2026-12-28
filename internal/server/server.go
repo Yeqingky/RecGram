@@ -48,12 +48,14 @@ type Server struct {
 	auth                     authCredentials
 	wg                       sync.WaitGroup
 	queueSyncMu              sync.Mutex
+	scheduleMu               sync.Mutex
 
 	taskMu         sync.Mutex
 	convertTasks   map[int64]*activeTask
-	sendTasks      map[int64]*activeTask
-	sendProgress   map[int64]queueSendProgressDTO
+	sendTasks      map[int64]*activeSendTask
 	convertBlocked map[int64]time.Time
+
+	sendOutputOverride func(ctx context.Context, rec store.Recording, settings store.Settings, output store.RecordingOutput, onProgress telegram.UploadProgressFunc) error
 }
 
 type activeTask struct {
@@ -61,6 +63,36 @@ type activeTask struct {
 	taskRowID int64
 	cancel    context.CancelFunc
 	paused    bool
+}
+
+type activeSendTask struct {
+	opMu       sync.Mutex
+	recording  store.Recording
+	taskRowID  int64
+	settings   store.Settings
+	ctx        context.Context
+	cancel     context.CancelFunc
+	paused     bool
+	stopping   bool
+	shutdown   bool
+	failureErr error
+	outputs    []store.RecordingOutput
+	inFlight   map[int]bool
+	progress   map[int]telegram.UploadProgress
+	sentFiles  int
+	totalFiles int
+}
+
+func (t *activeSendTask) nextPendingIndex() (int, bool) {
+	if t.paused || t.stopping {
+		return 0, false
+	}
+	for index := range t.outputs {
+		if !t.outputs[index].Sent && !t.inFlight[index] {
+			return index, true
+		}
+	}
+	return 0, false
 }
 
 var errTaskNotActive = errors.New("任务未在运行")
@@ -80,8 +112,7 @@ func New(parent context.Context, st *store.Store, dataDir string, interval time.
 		targetBroker:   newSSEBroker(),
 		queueBroker:    newSSEBroker(),
 		convertTasks:   make(map[int64]*activeTask),
-		sendTasks:      make(map[int64]*activeTask),
-		sendProgress:   make(map[int64]queueSendProgressDTO),
+		sendTasks:      make(map[int64]*activeSendTask),
 		convertBlocked: make(map[int64]time.Time),
 	}
 	auth, initialPassword, created, err := ensureAuth(st)
@@ -641,39 +672,6 @@ func (s *Server) convertTaskCount() int {
 	return len(s.convertTasks)
 }
 
-func (s *Server) addSendTask(rec store.Recording, taskRowID int64, cancel context.CancelFunc) *activeTask {
-	task := &activeTask{recording: rec, taskRowID: taskRowID, cancel: cancel}
-	s.taskMu.Lock()
-	s.sendTasks[rec.ID] = task
-	s.taskMu.Unlock()
-	return task
-}
-
-func (s *Server) removeSendTask(id int64, task *activeTask) {
-	s.taskMu.Lock()
-	if current, ok := s.sendTasks[id]; ok && (task == nil || current == task) {
-		delete(s.sendTasks, id)
-	}
-	s.taskMu.Unlock()
-}
-
-func (s *Server) claimSendTask(id int64, task *activeTask) bool {
-	s.taskMu.Lock()
-	defer s.taskMu.Unlock()
-	current, ok := s.sendTasks[id]
-	if !ok || current != task || task.paused {
-		return false
-	}
-	delete(s.sendTasks, id)
-	return true
-}
-
-func (s *Server) sendTaskCount() int {
-	s.taskMu.Lock()
-	defer s.taskMu.Unlock()
-	return len(s.sendTasks)
-}
-
 func (s *Server) taskPaused(task *activeTask) bool {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
@@ -686,6 +684,13 @@ func (s *Server) hasActiveTask(recordingID int64) bool {
 	if _, ok := s.convertTasks[recordingID]; ok {
 		return true
 	}
+	_, ok := s.sendTasks[recordingID]
+	return ok
+}
+
+func (s *Server) hasSendTask(recordingID int64) bool {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
 	_, ok := s.sendTasks[recordingID]
 	return ok
 }
@@ -715,9 +720,9 @@ func (s *Server) pauseConvertTask(taskRowID int64) error {
 }
 
 func (s *Server) pauseSendTask(taskRowID int64) error {
-	s.taskMu.Lock()
 	var recID int64
-	var target *activeTask
+	var target *activeSendTask
+	s.taskMu.Lock()
 	for id, task := range s.sendTasks {
 		if task.taskRowID == taskRowID {
 			recID = id
@@ -725,48 +730,75 @@ func (s *Server) pauseSendTask(taskRowID int64) error {
 			break
 		}
 	}
-	if target == nil || target.paused {
+	s.taskMu.Unlock()
+	if target == nil {
+		return errTaskNotActive
+	}
+	target.opMu.Lock()
+	defer target.opMu.Unlock()
+
+	s.taskMu.Lock()
+	current, ok := s.sendTasks[recID]
+	if !ok || current != target || target.paused || target.stopping {
 		s.taskMu.Unlock()
 		return errTaskNotActive
 	}
+	target.stopping = true
+	s.taskMu.Unlock()
+	if err := s.st.PauseQueueTask("send", taskRowID, recID); err != nil {
+		s.taskMu.Lock()
+		if current, ok := s.sendTasks[recID]; ok && current == target && !target.paused {
+			target.stopping = false
+		}
+		s.taskMu.Unlock()
+		s.triggerSend()
+		return err
+	}
+	s.taskMu.Lock()
 	target.paused = true
+	noInflight := len(target.inFlight) == 0
+	if noInflight {
+		delete(s.sendTasks, recID)
+	}
 	cancel := target.cancel
 	s.taskMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	return s.st.PauseQueueTask("send", taskRowID, recID)
-}
-
-func (s *Server) setSendProgress(taskRowID int64, progress queueSendProgressDTO) {
-	s.taskMu.Lock()
-	s.sendProgress[taskRowID] = progress
-	s.taskMu.Unlock()
-}
-
-func (s *Server) updateSendProgress(taskRowID int64, update func(*queueSendProgressDTO)) {
-	s.taskMu.Lock()
-	if progress, ok := s.sendProgress[taskRowID]; ok {
-		update(&progress)
-		s.sendProgress[taskRowID] = progress
+	if noInflight {
+		s.triggerSend()
 	}
-	s.taskMu.Unlock()
+	return nil
+}
+
+func (s *Server) sendUploadCountLocked() int {
+	count := 0
+	for _, task := range s.sendTasks {
+		count += len(task.inFlight)
+	}
+	return count
 }
 
 func (s *Server) getSendProgress(taskRowID int64) (queueSendProgressDTO, bool) {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
-	progress, ok := s.sendProgress[taskRowID]
-	return progress, ok
-}
-
-func (s *Server) clearSendProgress(taskRowID, recordingID int64, task *activeTask) {
-	s.taskMu.Lock()
-	defer s.taskMu.Unlock()
-	if current, ok := s.sendTasks[recordingID]; ok && current != task {
-		return
+	for _, task := range s.sendTasks {
+		if task.taskRowID != taskRowID {
+			continue
+		}
+		progress := queueSendProgressDTO{
+			SentFiles:  task.sentFiles,
+			TotalFiles: task.totalFiles,
+		}
+		for index := range task.inFlight {
+			current := task.progress[index]
+			progress.Uploaded += current.Uploaded
+			progress.Total += current.Total
+			progress.Speed += current.Speed
+		}
+		return progress, true
 	}
-	delete(s.sendProgress, taskRowID)
+	return queueSendProgressDTO{}, false
 }
 
 func (s *Server) convertBlockedUntil(id int64) (time.Time, bool) {
@@ -1140,6 +1172,9 @@ func (s *Server) nextSendRecording(settings store.Settings) (store.Recording, st
 		}
 		for _, candidate := range recordings {
 			afterID = candidate.ID
+			if s.hasSendTask(candidate.ID) {
+				continue
+			}
 			effective := s.effectiveSettings(settings, candidate)
 			if candidate.Status == "pending" && len(candidate.Outputs) == 0 {
 				continue
@@ -1160,6 +1195,7 @@ func (s *Server) nextSendRecording(settings store.Settings) (store.Recording, st
 func (s *Server) sendLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	defer s.shutdownActiveSendTasks()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -1176,102 +1212,197 @@ func (s *Server) sendLoop() {
 				log.Printf("读取设置失败: %v", err)
 				break
 			}
-			limit := settings.MaxSendConcurrency
-			if limit > 0 && s.sendTaskCount() >= limit {
-				break
-			}
-			rec, taskSettings, found, err := s.nextSendRecording(settings)
+			scheduled, err := s.scheduleSendUpload(settings)
 			if err != nil {
-				log.Printf("查询待发送录制失败: %v", err)
+				log.Printf("调度发送任务失败: %v", err)
 				break
 			}
-			if !found {
+			if !scheduled {
 				break
 			}
-			if rec.TelegramAccountID <= 0 || rec.TelegramChat == "" {
-				msg := "未配置 Telegram 发送目标"
-				taskRowID, err := s.ensureStageTask("send", &rec)
-				if err != nil {
-					log.Printf("创建发送任务失败: %v", err)
-					break
-				}
-				_ = s.st.UpdateRecordingStatus(rec.ID, "failed", msg, 0)
-				_ = s.st.UpdateQueueTask(taskRowID, "failed", msg, time.Now().Unix())
-				continue
-			}
-			taskRowID, err := s.ensureStageTask("send", &rec)
-			if err != nil {
-				log.Printf("创建发送任务失败: %v", err)
-				break
-			}
-			if err := s.st.UpdateRecordingStatus(rec.ID, "uploading", "", 0); err != nil {
-				log.Printf("更新发送状态失败: %v", err)
-				break
-			}
-			if err := s.st.UpdateQueueTask(taskRowID, "uploading", "", 0); err != nil {
-				log.Printf("更新发送队列任务失败: %v", err)
-			}
-			rec.Status = "uploading"
-			taskCtx, cancel := context.WithCancel(s.ctx)
-			task := s.addSendTask(rec, taskRowID, cancel)
-			s.triggerQueueUpdate()
-			s.wg.Add(1)
-			go s.runSendTask(taskCtx, rec, taskRowID, taskSettings, task)
 		}
 	}
 }
 
-func (s *Server) runSendTask(taskCtx context.Context, rec store.Recording, taskRowID int64, settings store.Settings, task *activeTask) {
-	defer s.wg.Done()
-	defer func() {
-		s.removeSendTask(rec.ID, task)
-		s.triggerSend()
-	}()
-	defer s.clearSendProgress(taskRowID, rec.ID, task)
-	err := s.sendRecording(taskCtx, rec, settings, taskRowID)
-	if taskCtx.Err() != nil || s.taskPaused(task) {
-		if s.ctx.Err() != nil && !s.taskPaused(task) {
-			_ = s.st.UpdateRecordingStatus(rec.ID, "pending", "", 0)
-			_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
+func (s *Server) shutdownActiveSendTasks() {
+	s.taskMu.Lock()
+	tasks := make(map[int64]*activeSendTask, len(s.sendTasks))
+	for id, task := range s.sendTasks {
+		tasks[id] = task
+	}
+	s.taskMu.Unlock()
+	for recID, task := range tasks {
+		task.opMu.Lock()
+		s.taskMu.Lock()
+		current, ok := s.sendTasks[recID]
+		if !ok || current != task {
+			s.taskMu.Unlock()
+			task.opMu.Unlock()
+			continue
 		}
-		return
+		if len(task.inFlight) > 0 {
+			task.shutdown = true
+			task.stopping = true
+			s.taskMu.Unlock()
+			task.opMu.Unlock()
+			continue
+		}
+		if task.paused {
+			delete(s.sendTasks, recID)
+			s.taskMu.Unlock()
+			task.opMu.Unlock()
+			continue
+		}
+		task.shutdown = true
+		task.stopping = true
+		taskRowID := task.taskRowID
+		s.taskMu.Unlock()
+		_ = s.st.UpdateRecordingStatus(recID, "pending", "", 0)
+		_ = s.st.UpdateQueueTask(taskRowID, "queued", "", 0)
+		s.taskMu.Lock()
+		if current, ok := s.sendTasks[recID]; ok && current == task {
+			delete(s.sendTasks, recID)
+		}
+		s.taskMu.Unlock()
+		task.opMu.Unlock()
 	}
-	if !s.claimSendTask(rec.ID, task) {
-		return
+}
+
+func (s *Server) scheduleSendUpload(settings store.Settings) (bool, error) {
+	s.scheduleMu.Lock()
+	defer s.scheduleMu.Unlock()
+	if s.ctx.Err() != nil {
+		return false, nil
 	}
+	s.taskMu.Lock()
+	limit := settings.MaxSendConcurrency
+	if limit > 0 && s.sendUploadCountLocked() >= limit {
+		s.taskMu.Unlock()
+		return false, nil
+	}
+	s.taskMu.Unlock()
+
+	rec, taskSettings, found, err := s.nextSendRecording(settings)
 	if err != nil {
-		if updateErr := s.st.UpdateRecordingStatus(rec.ID, "failed", err.Error(), 0); updateErr != nil {
-			log.Printf("更新发送失败状态失败: %v", updateErr)
-		}
-		if updateErr := s.st.UpdateQueueTask(taskRowID, "failed", err.Error(), time.Now().Unix()); updateErr != nil {
-			log.Printf("更新发送队列任务失败: %v", updateErr)
-		}
-		return
+		return false, err
 	}
-	now := time.Now().Unix()
-	if err := s.st.UpdateRecordingStatus(rec.ID, "sent", "", now); err != nil {
-		log.Printf("更新发送完成状态失败: %v", err)
+
+	s.taskMu.Lock()
+	var active *activeSendTask
+	var activeID int64
+	for id, task := range s.sendTasks {
+		if _, ok := task.nextPendingIndex(); !ok {
+			continue
+		}
+		if active == nil || id < activeID {
+			active = task
+			activeID = id
+		}
 	}
-	if err := s.st.UpdateQueueTask(taskRowID, "sent", "", now); err != nil {
+	if active != nil && (!found || activeID <= rec.ID) {
+		index, ok := active.nextPendingIndex()
+		if !ok {
+			s.taskMu.Unlock()
+			return true, nil
+		}
+		output := s.reserveSendUploadLocked(active, index)
+		s.taskMu.Unlock()
+		go s.uploadSendFile(active, index, output)
+		return true, nil
+	}
+	if active == nil && !found {
+		s.taskMu.Unlock()
+		return false, nil
+	}
+	s.taskMu.Unlock()
+
+	if rec.TelegramAccountID <= 0 || rec.TelegramChat == "" {
+		msg := "未配置 Telegram 发送目标"
+		taskRowID, err := s.ensureStageTask("send", &rec)
+		if err != nil {
+			return false, err
+		}
+		_ = s.st.UpdateRecordingStatus(rec.ID, "failed", msg, 0)
+		_ = s.st.UpdateQueueTask(taskRowID, "failed", msg, time.Now().Unix())
+		s.triggerQueueUpdate()
+		return true, nil
+	}
+	taskRowID, err := s.ensureStageTask("send", &rec)
+	if err != nil {
+		return false, err
+	}
+	outputs := rec.Outputs
+	if len(outputs) == 0 {
+		outputs = originalOutputs(rec.Files)
+	}
+	outputs = append([]store.RecordingOutput(nil), outputs...)
+	sentFiles := 0
+	for _, output := range outputs {
+		if output.Sent {
+			sentFiles++
+		}
+	}
+	totalFiles := len(outputs)
+	if sentFiles >= totalFiles {
+		now := time.Now().Unix()
+		_ = s.st.UpdateRecordingStatus(rec.ID, "sent", "", now)
+		_ = s.st.UpdateQueueTask(taskRowID, "sent", "", now)
+		s.triggerQueueUpdate()
+		return true, nil
+	}
+	if err := s.st.UpdateRecordingStatus(rec.ID, "uploading", "", 0); err != nil {
+		return false, err
+	}
+	if err := s.st.UpdateQueueTask(taskRowID, "uploading", "", 0); err != nil {
 		log.Printf("更新发送队列任务失败: %v", err)
 	}
-	if settings.AutoDeleteConvertedAfterSend {
-		for _, output := range rec.Outputs {
-			if output.Original {
-				continue
-			}
-			if err := removeFile(output.Path); err != nil {
-				log.Printf("删除转码文件失败: %s: %v", output.Path, err)
-			}
+	rec.Status = "uploading"
+	taskCtx, cancel := context.WithCancel(s.ctx)
+	task := &activeSendTask{
+		recording:  rec,
+		taskRowID:  taskRowID,
+		settings:   taskSettings,
+		ctx:        taskCtx,
+		cancel:     cancel,
+		outputs:    outputs,
+		inFlight:   make(map[int]bool),
+		progress:   make(map[int]telegram.UploadProgress),
+		sentFiles:  sentFiles,
+		totalFiles: totalFiles,
+	}
+	s.taskMu.Lock()
+	if _, ok := s.sendTasks[rec.ID]; ok {
+		s.taskMu.Unlock()
+		cancel()
+		return false, fmt.Errorf("发送任务已存在: %d", rec.ID)
+	}
+	s.sendTasks[rec.ID] = task
+	index, ok := task.nextPendingIndex()
+	if !ok {
+		delete(s.sendTasks, rec.ID)
+		s.taskMu.Unlock()
+		cancel()
+		return true, nil
+	}
+	output := s.reserveSendUploadLocked(task, index)
+	s.taskMu.Unlock()
+	go s.uploadSendFile(task, index, output)
+	s.triggerQueueUpdate()
+	return true, nil
+}
+
+func (s *Server) reserveSendUploadLocked(task *activeSendTask, index int) store.RecordingOutput {
+	output := task.outputs[index]
+	if output.Size <= 0 && output.Path != "" {
+		if info, err := os.Stat(output.Path); err == nil {
+			output.Size = info.Size()
+			task.outputs[index].Size = output.Size
 		}
 	}
-	if settings.AutoDeleteOriginalAfterSend {
-		for _, file := range rec.Files {
-			if err := removeFile(file.Path); err != nil {
-				log.Printf("删除原始文件失败: %s: %v", file.Path, err)
-			}
-		}
-	}
+	task.inFlight[index] = true
+	task.progress[index] = telegram.UploadProgress{Total: output.Size}
+	s.wg.Add(1)
+	return output
 }
 
 func removeFile(path string) error {
@@ -1284,19 +1415,29 @@ func removeFile(path string) error {
 	return nil
 }
 
-func (s *Server) sendRecording(ctx context.Context, rec store.Recording, settings store.Settings, taskRowID int64) error {
-	outputs := rec.Outputs
-	if len(outputs) == 0 {
-		outputs = originalOutputs(rec.Files)
-	}
-	sentFiles := 0
-	for _, output := range outputs {
-		if output.Sent {
-			sentFiles++
+func (s *Server) uploadSendFile(task *activeSendTask, index int, output store.RecordingOutput) {
+	defer s.wg.Done()
+	err := s.sendRecordingOutput(task, index, output)
+	s.handleSendFileDone(task, index, err)
+}
+
+func (s *Server) sendRecordingOutput(task *activeSendTask, index int, output store.RecordingOutput) error {
+	rec := task.recording
+	settings := task.settings
+	ctx := task.ctx
+	onProgress := func(progress telegram.UploadProgress) {
+		s.taskMu.Lock()
+		if current, ok := s.sendTasks[rec.ID]; ok && current == task && !task.paused && task.inFlight[index] {
+			task.progress[index] = progress
 		}
+		s.taskMu.Unlock()
 	}
-	totalFiles := len(outputs)
-	s.setSendProgress(taskRowID, queueSendProgressDTO{SentFiles: sentFiles, TotalFiles: totalFiles})
+	if output.Path == "" {
+		return errors.New("发送文件路径为空")
+	}
+	if s.sendOutputOverride != nil {
+		return s.sendOutputOverride(ctx, rec, settings, output, onProgress)
+	}
 	var ffmpegPath string
 	if path, err := ffmpeg.Resolve(ctx, settings.FFmpegPath); err == nil {
 		ffmpegPath = path
@@ -1309,63 +1450,182 @@ func (s *Server) sendRecording(ctx context.Context, rec store.Recording, setting
 	if rec.CreatedAt <= 0 {
 		recordingTime = time.Now()
 	}
-	for index, output := range outputs {
-		if output.Sent {
-			continue
-		}
-		if output.Path == "" {
-			return errors.New("发送文件路径为空")
-		}
-		size := output.Size
-		if size <= 0 {
-			if info, err := os.Stat(output.Path); err == nil {
-				size = info.Size()
-			}
-		}
-		s.setSendProgress(taskRowID, queueSendProgressDTO{
-			SentFiles:  sentFiles,
-			TotalFiles: totalFiles,
-			Total:      size,
-		})
-		onProgress := func(progress telegram.UploadProgress) {
-			s.updateSendProgress(taskRowID, func(current *queueSendProgressDTO) {
-				current.Uploaded = progress.Uploaded
-				if progress.Total > 0 {
-					current.Total = progress.Total
-				}
-				current.Speed = progress.Speed
-			})
-		}
-		filename := filepath.Base(output.Path)
-		caption := templating.Render(settings.DescriptionTemplate, templating.DescriptionVariables(
-			recordingTime, rec.Platform, rec.HostName, rec.RoomName, filename, customVariables,
-		))
-		if strings.EqualFold(filepath.Ext(output.Path), ".mp4") {
-			var meta telegram.VideoMeta
-			if ffmpegPath != "" {
-				if info, err := ffmpeg.ProbeVideo(ctx, ffmpegPath, output.Path); err == nil {
-					meta = telegram.VideoMeta{
-						Duration: info.Duration,
-						Width:    info.Width,
-						Height:   info.Height,
-					}
+	filename := filepath.Base(output.Path)
+	caption := templating.Render(settings.DescriptionTemplate, templating.DescriptionVariables(
+		recordingTime, rec.Platform, rec.HostName, rec.RoomName, filename, customVariables,
+	))
+	if strings.EqualFold(filepath.Ext(output.Path), ".mp4") {
+		var meta telegram.VideoMeta
+		if ffmpegPath != "" {
+			if info, err := ffmpeg.ProbeVideo(ctx, ffmpegPath, output.Path); err == nil {
+				meta = telegram.VideoMeta{
+					Duration: info.Duration,
+					Width:    info.Width,
+					Height:   info.Height,
 				}
 			}
-			if err := s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, meta, onProgress); err != nil {
-				return err
-			}
-		} else if err := s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, onProgress); err != nil {
-			return err
 		}
-		if err := s.st.MarkRecordingOutputSent(rec.ID, index); err != nil {
-			return fmt.Errorf("保存文件发送状态失败: %w", err)
-		}
-		sentFiles++
-		s.updateSendProgress(taskRowID, func(current *queueSendProgressDTO) {
-			current.SentFiles = sentFiles
-		})
+		return s.tg.SendVideo(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, meta, onProgress)
 	}
-	return nil
+	return s.tg.SendFile(ctx, rec.TelegramAccountID, rec.TelegramChat, output.Path, caption, onProgress)
+}
+
+func (s *Server) handleSendFileDone(task *activeSendTask, index int, uploadErr error) {
+	recID := task.recording.ID
+	task.opMu.Lock()
+	defer task.opMu.Unlock()
+
+	s.taskMu.Lock()
+	current, ok := s.sendTasks[recID]
+	if !ok || current != task {
+		s.taskMu.Unlock()
+		return
+	}
+	delete(task.inFlight, index)
+	delete(task.progress, index)
+	paused := task.paused
+	if uploadErr != nil {
+		if !paused {
+			if s.ctx.Err() != nil {
+				task.shutdown = true
+				task.stopping = true
+			} else if !task.stopping {
+				task.stopping = true
+				task.failureErr = uploadErr
+			}
+		}
+	} else {
+		if !task.outputs[index].Sent {
+			task.outputs[index].Sent = true
+			task.sentFiles++
+		}
+		if !paused && s.ctx.Err() != nil {
+			task.shutdown = true
+			task.stopping = true
+		}
+	}
+	saveOutputs := uploadErr == nil
+	outputs := append([]store.RecordingOutput(nil), task.outputs...)
+	s.taskMu.Unlock()
+
+	if saveOutputs {
+		if err := s.st.SetRecordingOutputs(recID, outputs); err != nil {
+			saveErr := fmt.Errorf("保存文件发送状态失败: %w", err)
+			s.taskMu.Lock()
+			if task.paused {
+				log.Printf("%v", saveErr)
+			} else if !task.stopping {
+				task.stopping = true
+				task.failureErr = saveErr
+			} else if task.failureErr == nil && !task.shutdown {
+				task.failureErr = saveErr
+			}
+			s.taskMu.Unlock()
+		}
+	}
+
+	var action string
+	var message string
+	var settings store.Settings
+	var deletedOutputs []store.RecordingOutput
+	var deletedFiles []store.RecordingFile
+	s.taskMu.Lock()
+	if current, ok := s.sendTasks[recID]; !ok || current != task {
+		s.taskMu.Unlock()
+		return
+	}
+	if len(task.inFlight) > 0 {
+		s.taskMu.Unlock()
+		s.triggerSend()
+		return
+	}
+	switch {
+	case task.paused:
+		action = "paused"
+	case task.failureErr == nil && task.sentFiles >= task.totalFiles:
+		action = "sent"
+		task.stopping = true
+		settings = task.settings
+		deletedOutputs = append([]store.RecordingOutput(nil), task.outputs...)
+		deletedFiles = append([]store.RecordingFile(nil), task.recording.Files...)
+	case task.shutdown || s.ctx.Err() != nil:
+		action = "pending"
+		task.stopping = true
+	case task.stopping:
+		action = "failed"
+		message = "发送失败"
+		if task.failureErr != nil {
+			message = task.failureErr.Error()
+		}
+	default:
+		s.taskMu.Unlock()
+		s.triggerSend()
+		return
+	}
+	taskRowID := task.taskRowID
+	cancel := task.cancel
+	if action == "paused" {
+		delete(s.sendTasks, recID)
+	}
+	s.taskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	switch action {
+	case "paused":
+		s.triggerSend()
+		return
+	case "sent":
+		now := time.Now().Unix()
+		if err := s.st.UpdateRecordingStatus(recID, "sent", "", now); err != nil {
+			log.Printf("更新发送完成状态失败: %v", err)
+		}
+		if err := s.st.UpdateQueueTask(taskRowID, "sent", "", now); err != nil {
+			log.Printf("更新发送队列任务失败: %v", err)
+		}
+	case "pending":
+		if err := s.st.UpdateRecordingStatus(recID, "pending", "", 0); err != nil {
+			log.Printf("更新待发送状态失败: %v", err)
+		}
+		if err := s.st.UpdateQueueTask(taskRowID, "queued", "", 0); err != nil {
+			log.Printf("更新发送队列任务失败: %v", err)
+		}
+	case "failed":
+		if err := s.st.UpdateRecordingStatus(recID, "failed", message, 0); err != nil {
+			log.Printf("更新发送失败状态失败: %v", err)
+		}
+		if err := s.st.UpdateQueueTask(taskRowID, "failed", message, time.Now().Unix()); err != nil {
+			log.Printf("更新发送队列任务失败: %v", err)
+		}
+	}
+
+	s.taskMu.Lock()
+	if current, ok := s.sendTasks[recID]; ok && current == task {
+		delete(s.sendTasks, recID)
+	}
+	s.taskMu.Unlock()
+
+	if action == "sent" {
+		if settings.AutoDeleteConvertedAfterSend {
+			for _, output := range deletedOutputs {
+				if output.Original {
+					continue
+				}
+				if err := removeFile(output.Path); err != nil {
+					log.Printf("删除转码文件失败: %s: %v", output.Path, err)
+				}
+			}
+		}
+		if settings.AutoDeleteOriginalAfterSend {
+			for _, file := range deletedFiles {
+				if err := removeFile(file.Path); err != nil {
+					log.Printf("删除原始文件失败: %s: %v", file.Path, err)
+				}
+			}
+		}
+	}
+	s.triggerSend()
 }
 
 func (s *Server) cleanupLoop() {

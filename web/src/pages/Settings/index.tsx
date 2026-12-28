@@ -120,7 +120,7 @@ export default function SettingsPage() {
     defaultValues: {
       max_recording_concurrency: 0,
       max_convert_concurrency: 1,
-      max_send_concurrency: 0,
+      max_send_concurrency: 3,
       queue_cleanup_days: 7,
       premium_4gb_upload: true,
       single_file_size_percent: 90,
@@ -188,7 +188,7 @@ export default function SettingsPage() {
       const data = await api.updateSettings({
         max_recording_concurrency: settings?.max_recording_concurrency ?? 0,
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
-        max_send_concurrency: settings?.max_send_concurrency ?? 0,
+        max_send_concurrency: settings?.max_send_concurrency ?? 3,
         queue_cleanup_days: settings?.queue_cleanup_days ?? 7,
         premium_4gb_upload: settings?.premium_4gb_upload ?? true,
         single_file_size_percent: settings?.single_file_size_percent ?? 90,
@@ -256,7 +256,7 @@ export default function SettingsPage() {
         ),
         max_send_concurrency: normalizeNumber(
           Number(values.max_send_concurrency),
-          0,
+          3,
         ),
         queue_cleanup_days: normalizeNumber(
           Number(values.queue_cleanup_days),
@@ -330,7 +330,7 @@ export default function SettingsPage() {
       const data = await api.updateSettings({
         max_recording_concurrency: settings?.max_recording_concurrency ?? 0,
         max_convert_concurrency: settings?.max_convert_concurrency ?? 1,
-        max_send_concurrency: settings?.max_send_concurrency ?? 0,
+        max_send_concurrency: settings?.max_send_concurrency ?? 3,
         queue_cleanup_days: settings?.queue_cleanup_days ?? 7,
         premium_4gb_upload: settings?.premium_4gb_upload ?? true,
         single_file_size_percent: settings?.single_file_size_percent ?? 90,
