@@ -260,8 +260,50 @@ func (s *Server) triggerQueues() {
 	s.triggerSend()
 }
 
+func (s *Server) failUnfinishedRecordingTask(event recorder.RecordingEvent) {
+	s.queueSyncMu.Lock()
+	defer s.queueSyncMu.Unlock()
+	message := event.Error
+	if message == "" {
+		message = "录制失败"
+	}
+	timestamp := event.CompletedAt.Unix()
+	if timestamp == 0 {
+		timestamp = time.Now().Unix()
+	}
+	task, err := s.st.GetUnfinishedRecordingQueueTaskByURL(event.URL)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := s.st.CreateQueueTask(store.QueueHistory{
+			Queue:      "recording",
+			HostName:   event.HostName,
+			RoomName:   event.RoomName,
+			TargetURL:  event.URL,
+			Status:     "failed",
+			Message:    message,
+			CreatedAt:  timestamp,
+			FinishedAt: timestamp,
+		}); err != nil {
+			log.Printf("保存录制失败队列任务失败: %v", err)
+		}
+		s.triggerQueueUpdate()
+		return
+	}
+	if err != nil {
+		log.Printf("读取录制队列任务失败: %v", err)
+		return
+	}
+	if err := s.st.UpdateQueueTask(task.ID, "failed", message, timestamp); err != nil {
+		log.Printf("更新录制队列任务失败: %v", err)
+		return
+	}
+	s.triggerQueueUpdate()
+}
+
 func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 	if len(event.Files) == 0 {
+		if event.Status == "failed" {
+			s.failUnfinishedRecordingTask(event)
+		}
 		return
 	}
 	status := "skipped"
@@ -278,7 +320,6 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 	}
 	recordErr := ""
 	if event.Status == "failed" {
-		status = "failed"
 		recordErr = event.Error
 		if recordErr == "" {
 			recordErr = "录制失败"
@@ -333,23 +374,6 @@ func (s *Server) handleRecordingEvent(event recorder.RecordingEvent) {
 			log.Printf("创建队列任务失败: %v", err)
 		}
 		s.triggerQueues()
-	case "failed":
-		if _, err := s.st.CreateQueueTask(store.QueueHistory{
-			Queue:       "send",
-			TaskID:      rec.TaskID,
-			RecordingID: rec.ID,
-			FileName:    rec.FileName,
-			HostName:    rec.HostName,
-			RoomName:    rec.RoomName,
-			TargetURL:   rec.TargetURL,
-			Status:      "failed",
-			Message:     recordErr,
-			FileSize:    rec.FileSize,
-			CreatedAt:   createdAt,
-			FinishedAt:  createdAt,
-		}); err != nil {
-			log.Printf("保存录制失败发送队列任务失败: %v", err)
-		}
 	case "skipped":
 		if _, err := s.st.CreateQueueTask(store.QueueHistory{
 			Queue:       "send",
@@ -375,10 +399,11 @@ func (s *Server) ensureRecordingTaskForEvent(rec store.Recording, finishedAt int
 	s.queueSyncMu.Lock()
 	defer s.queueSyncMu.Unlock()
 	taskStatus := "completed"
-	taskMessage := ""
+	taskMessage := rec.Error
 	if rec.Status == "failed" {
 		taskStatus = "failed"
-		taskMessage = rec.Error
+	} else if taskMessage != "" {
+		taskStatus = "interrupted"
 	}
 	var taskID int64
 	task, err := s.st.GetUnfinishedRecordingQueueTaskByURL(rec.TargetURL)
@@ -386,7 +411,7 @@ func (s *Server) ensureRecordingTaskForEvent(rec store.Recording, finishedAt int
 		if err := s.st.FinishRecordingQueueTask(task.ID, rec.ID, rec.FileName, rec.FileSize, rec.HostName, rec.RoomName, rec.TargetURL, finishedAt); err != nil {
 			return 0, err
 		}
-		if taskStatus != "completed" {
+		if taskStatus != "completed" || taskMessage != "" {
 			if err := s.st.UpdateQueueTask(task.ID, taskStatus, taskMessage, finishedAt); err != nil {
 				return 0, err
 			}

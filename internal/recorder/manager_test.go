@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,5 +31,19 @@ func TestBuildOutputBaseUsesTemplateAndCustomVariables(t *testing.T) {
 	}
 	if existing != want+"_1" {
 		t.Fatalf("重名文件应追加序号: got=%q want=%q", existing, want+"_1")
+	}
+}
+
+func TestFinalizeRecordingReportsErrorWithoutFiles(t *testing.T) {
+	var got RecordingEvent
+	r := &runner{
+		url: "https://example.com/live",
+		onRecord: func(event RecordingEvent) {
+			got = event
+		},
+	}
+	r.finalizeRecording(nil, "主播", "房间", errors.New("read tcp: no route to host"))
+	if got.Status != "failed" || got.Error != "read tcp: no route to host" || len(got.Files) != 0 {
+		t.Fatalf("无分片录制错误事件异常: %+v", got)
 	}
 }

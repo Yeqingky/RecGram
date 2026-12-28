@@ -32,6 +32,7 @@ const statusMeta: Record<
     recording: { label: '录制中', tone: 'success' },
     queued: { label: '排队中', tone: 'muted' },
     completed: { label: '已完成', tone: 'muted' },
+    interrupted: { label: '异常中断', tone: 'warning' },
     failed: { label: '失败', tone: 'danger' },
   },
   convert: {

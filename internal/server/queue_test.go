@@ -74,9 +74,26 @@ func TestBuildTaskQueueDynamicOmitsHistoryAndSkipsSync(t *testing.T) {
 	}
 }
 
-func TestHandleRecordingEventFailedStatus(t *testing.T) {
+func TestHandleRecordingEventFailedStatusPreservesFiles(t *testing.T) {
 	st := openServerTestStore(t)
 	url := "https://example.com/failed-live"
+	account, err := st.AddTelegramAccount(store.TelegramAccount{
+		Name: "测试账号", Mode: "bot", APIID: 1, APIHash: "hash", BotToken: "token",
+	})
+	if err != nil {
+		t.Fatalf("新增 Telegram 账号失败: %v", err)
+	}
+	tgTarget, err := st.AddTelegramTarget(account.ID, "-1001", "测试群")
+	if err != nil {
+		t.Fatalf("新增 Telegram 发送目标失败: %v", err)
+	}
+	target, err := st.AddTarget(url, true)
+	if err != nil {
+		t.Fatalf("新增监听目标失败: %v", err)
+	}
+	if _, err := st.SetTargetTelegram(target.ID, account.ID, tgTarget.ID); err != nil {
+		t.Fatalf("绑定发送目标失败: %v", err)
+	}
 	taskID, err := st.CreateQueueTask(store.QueueHistory{
 		Queue:     "recording",
 		TargetURL: url,
@@ -101,22 +118,52 @@ func TestHandleRecordingEventFailedStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取录制队列任务失败: %v", err)
 	}
-	if task.Status != "failed" || task.Message != "流中断" || task.FinishedAt != 200 || task.RecordingID <= 0 {
-		t.Fatalf("录制队列任务应记录失败状态: %+v", task)
+	if task.Status != "interrupted" || task.Message != "流中断" || task.FinishedAt != 200 || task.RecordingID <= 0 {
+		t.Fatalf("已有录制分片应保留并标记为异常中断: %+v", task)
 	}
 	rec, err := st.GetRecording(task.RecordingID)
 	if err != nil {
 		t.Fatalf("读取录制记录失败: %v", err)
 	}
-	if rec.Status != "failed" || rec.Error != "流中断" {
-		t.Fatalf("录制记录应记录失败状态: %+v", rec)
+	if rec.Status != "pending" || rec.Error != "流中断" || len(rec.Files) != 1 {
+		t.Fatalf("中断录制应保留分片并进入后续队列: %+v", rec)
 	}
-	sendHistory, err := st.ListFinishedQueueTasks("send", 10)
+	convertTasks, err := st.ListUnfinishedQueueTasks("convert")
 	if err != nil {
-		t.Fatalf("查询发送历史失败: %v", err)
+		t.Fatalf("查询转码队列失败: %v", err)
 	}
-	if len(sendHistory) != 1 || sendHistory[0].Status != "failed" || sendHistory[0].Message != "流中断" {
-		t.Fatalf("发送历史应记录录制失败: %+v", sendHistory)
+	if len(convertTasks) != 1 || convertTasks[0].RecordingID != rec.ID {
+		t.Fatalf("中断录制应创建转码队列任务: %+v", convertTasks)
+	}
+}
+
+func TestHandleRecordingEventFailedWithoutFilesUpdatesTask(t *testing.T) {
+	st := openServerTestStore(t)
+	url := "https://example.com/empty-failed-live"
+	taskID, err := st.CreateQueueTask(store.QueueHistory{
+		Queue:     "recording",
+		TargetURL: url,
+		Status:    "recording",
+		CreatedAt: 100,
+	})
+	if err != nil {
+		t.Fatalf("创建录制队列任务失败: %v", err)
+	}
+	s := &Server{st: st}
+	s.handleRecordingEvent(recorder.RecordingEvent{
+		URL:         url,
+		HostName:    "主播",
+		RoomName:    "房间",
+		Status:      "failed",
+		Error:       "read tcp: no route to host",
+		CompletedAt: time.Unix(200, 0),
+	})
+	task, err := st.GetQueueTask(taskID)
+	if err != nil {
+		t.Fatalf("读取录制队列任务失败: %v", err)
+	}
+	if task.Status != "failed" || task.Message != "read tcp: no route to host" || task.FinishedAt != 200 {
+		t.Fatalf("无分片失败应记录真实错误: %+v", task)
 	}
 }
 

@@ -726,6 +726,23 @@ func (r *runner) finalizeRecording(paths []string, hostName, roomName string, re
 		files = append(files, RecordingFile{Path: path, Size: info.Size()})
 	}
 	if len(files) == 0 {
+		if recordErr == nil {
+			return
+		}
+		callback := r.onRecord
+		if callback == nil {
+			return
+		}
+		callback(RecordingEvent{
+			URL:         r.url,
+			LiveID:      r.liveID,
+			Platform:    r.platform,
+			HostName:    hostName,
+			RoomName:    roomName,
+			Status:      "failed",
+			Error:       recordErr.Error(),
+			CompletedAt: time.Now(),
+		})
 		return
 	}
 	callback := r.onRecord

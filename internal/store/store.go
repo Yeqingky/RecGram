@@ -373,7 +373,16 @@ CREATE TABLE IF NOT EXISTS admin_auth (
 	if err := s.backfillQueueTasks(); err != nil {
 		return err
 	}
+	if err := s.backfillInterruptedQueueTasks(); err != nil {
+		return err
+	}
 	return s.clearDefaultTargetOverrides()
+}
+
+func (s *Store) backfillInterruptedQueueTasks() error {
+	_, err := s.db.Exec(`UPDATE queue_history SET status = 'interrupted'
+		WHERE queue = 'recording' AND status = 'failed' AND file_size > 0`)
+	return err
 }
 
 func (s *Store) clearDefaultTargetOverrides() error {
@@ -1289,7 +1298,7 @@ func (s *Store) CleanupQueueHistory(days int, now time.Time) error {
 	}
 	if _, err := tx.Exec(`DELETE FROM queue_history
 		WHERE queue = 'recording' AND finished_at > 0 AND finished_at < ?
-			AND status IN ('completed', 'failed')
+			AND status IN ('completed', 'failed', 'interrupted')
 			AND NOT EXISTS (SELECT 1 FROM queue_history c WHERE c.task_id = queue_history.id)`, cutoff); err != nil {
 		return err
 	}
